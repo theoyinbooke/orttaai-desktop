@@ -23,12 +23,12 @@ jobs:
       max-parallel: 1
       matrix:
         include:
+          - platform: windows-11-arm # arm64 nsis (.exe)
+            args: '--target aarch64-pc-windows-msvc --bundles nsis'
           - platform: ubuntu-22.04 # deb / rpm / AppImage
             args: ''
           - platform: windows-latest # x64 nsis (.exe) / msi
             args: ''
-          - platform: windows-11-arm # arm64 nsis (.exe)
-            args: '--target aarch64-pc-windows-msvc --bundles nsis'
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
