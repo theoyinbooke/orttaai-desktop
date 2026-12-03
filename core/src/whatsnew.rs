@@ -48,6 +48,15 @@ pub const MAX_DETAIL_LENGTH: usize = 140;
 /// at most three highlights, the ones people will notice, in plain words.
 pub const RELEASES: &[Release] = &[
     Release {
+        version: "0.8.2",
+        items: &[Item {
+            id: "0.8.2-windows-arm64",
+            title: "Native Windows on Arm",
+            detail: "Orttaai now ships a native ARM64 Windows installer for Snapdragon X and Surface Laptop Ultra PCs, with faster on-device speech.",
+            art: Art::Symbol("bolt"),
+        }],
+    },
+    Release {
         version: "0.8.1",
         items: &[Item {
             id: "0.8.1-quick-paste",

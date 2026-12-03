@@ -68,8 +68,9 @@ Download the installer for your platform from the
 | **Linux** — AppImage (portable) | `Orttaai_<version>_amd64.AppImage` |
 | **Linux** — Debian / Ubuntu | `Orttaai_<version>_amd64.deb` |
 | **Linux** — Fedora / RHEL | `Orttaai-<version>-1.x86_64.rpm` |
-| **Windows** — installer (.exe) | `Orttaai_<version>_x64-setup.exe` |
-| **Windows** — MSI | `Orttaai_<version>_x64_en-US.msi` |
+| **Windows (x64)** — installer (.exe) | `Orttaai_<version>_x64-setup.exe` |
+| **Windows (x64)** — MSI | `Orttaai_<version>_x64_en-US.msi` |
+| **Windows (ARM64)** — installer (.exe) | `Orttaai_<version>_arm64-setup.exe` |
 
 ```bash
 # Linux — AppImage (no install needed)
