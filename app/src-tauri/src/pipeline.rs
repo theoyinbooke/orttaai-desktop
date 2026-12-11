@@ -144,13 +144,31 @@ pub fn build_rewriter(settings: &Settings) -> Option<Box<dyn EditRewriter>> {
     if !settings.edit_commands_enabled {
         return None;
     }
-    let model = edit_model(settings)?;
+    let client = client_from_settings(settings);
+    let mut word_hints = Vec::new();
+    let v3_model = if settings.polish_engine == orttaai_core::settings::PolishEngine::PolishProV3 {
+        client
+            .list_models()
+            .ok()
+            .map(|models| models.into_iter().map(|m| m.name).collect::<Vec<_>>())
+            .and_then(|names| orttaai_core::llm::catalog::installed_polish_pro_v3(&names))
+    } else {
+        None
+    };
+    let model = match v3_model {
+        Some(v3) => {
+            word_hints = processor(settings).vocabulary_terms();
+            v3
+        }
+        None => edit_model(settings)?,
+    };
     Some(Box::new(LlmRewriter {
-        client: client_from_settings(settings),
+        client,
         options: orttaai_core::edit::EditOptions {
             model,
             timeout_ms: settings.edit_timeout_ms,
             max_chars: settings.edit_max_chars,
+            word_hints,
         },
         processor: orttaai_core::edit::EditCommandProcessor::new(),
     }))

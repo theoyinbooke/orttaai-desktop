@@ -48,6 +48,29 @@ pub const MAX_DETAIL_LENGTH: usize = 140;
 /// at most three highlights, the ones people will notice, in plain words.
 pub const RELEASES: &[Release] = &[
     Release {
+        version: "1.24.0",
+        items: &[
+            Item {
+                id: "1.24.0-polish-pro-v3",
+                title: "OrttaKey Polish Pro v3",
+                detail: "Our 291 MB custom polish model cleans dictation, respects your Words, and handles voice edits in one fast pass on your local AI server.",
+                art: Art::Symbol("bolt"),
+            },
+            Item {
+                id: "1.24.0-resilient-downloads",
+                title: "Steadier model downloads",
+                detail: "Downloads honor managed HF_ENDPOINT mirrors, detect Wi-Fi login or firewall block pages immediately, and resume right where they stopped.",
+                art: Art::Updates,
+            },
+            Item {
+                id: "1.24.0-unified-version",
+                title: "One version across devices",
+                detail: "Orttaai on Windows and Linux now shares version 1.24.0 with Mac, iPhone, and Android so every device stays cleanly in step.",
+                art: Art::Milestones,
+            },
+        ],
+    },
+    Release {
         version: "0.8.2",
         items: &[Item {
             id: "0.8.2-windows-arm64",

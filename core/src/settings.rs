@@ -49,8 +49,10 @@ pub enum LlmProvider {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PolishEngine {
-    /// The S1-mini polish model (Qwen3 0.6B fine-tune), served by the local LLM host.
+    /// OrttaKey Polish Pro v3 (0.6B 28L, 32k vocab, 291 MB), served by the local LLM host.
     #[default]
+    PolishProV3,
+    /// Legacy S1-mini polish model (Qwen3 0.6B fine-tune), served by the local LLM host.
     S1Mini,
     /// Any general model on the local LLM host.
     LocalLlm,
@@ -319,7 +321,7 @@ impl Default for Settings {
             ollama_endpoint: "http://localhost:11434".to_string(),
             lmstudio_endpoint: "http://localhost:1234".to_string(),
             polish_enabled: false,
-            polish_engine: PolishEngine::S1Mini,
+            polish_engine: PolishEngine::PolishProV3,
             polish_model: "gemma4:e2b".to_string(),
             polish_timeout_ms: 3000,
             polish_max_chars: 400,

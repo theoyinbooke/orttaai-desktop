@@ -611,6 +611,8 @@ pub fn run() {
             ai::ai_warm_models,
             ai::s1_mini_status,
             ai::s1_mini_install,
+            ai::polish_pro_v3_status,
+            ai::polish_pro_v3_install,
             ai::ai_polish_test,
             ai::ai_rewrite_selection,
             ai::chat_conversations,

@@ -68,6 +68,8 @@ export const ai = {
   warm: () => call<{ model: string; ms: number }[]>("ai_warm_models"),
   s1Status: () => call<S1MiniStatus>("s1_mini_status"),
   s1Install: () => call("s1_mini_install"),
+  polishProV3Status: () => call<S1MiniStatus>("polish_pro_v3_status"),
+  polishProV3Install: () => call("polish_pro_v3_install"),
   polishTest: (text: string) => call<PolishOutcome>("ai_polish_test", { text }),
   rewrite: (selection: string, instruction: string) =>
     call<string>("ai_rewrite_selection", { selection, instruction }),

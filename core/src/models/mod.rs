@@ -560,6 +560,23 @@ const DOWNLOAD_ATTEMPTS: u32 = 6;
 /// from where it is with a fresh request.
 const REQUEST_SECONDS: u64 = 120;
 
+/// Rewrites `https://huggingface.co/...` through `HF_ENDPOINT` when set on a
+/// managed machine, leaving all other URLs unchanged.
+pub(crate) fn resolve_hf_mirror(url: &str) -> String {
+    let Ok(endpoint) = std::env::var("HF_ENDPOINT") else {
+        return url.to_string();
+    };
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    if trimmed.is_empty() || (!trimmed.starts_with("https://") && !trimmed.starts_with("http://")) {
+        return url.to_string();
+    }
+    if let Some(rest) = url.strip_prefix("https://huggingface.co") {
+        format!("{trimmed}{rest}")
+    } else {
+        url.to_string()
+    }
+}
+
 /// GET `url` into `part`, continuing an earlier partial file with an HTTP
 /// Range request and retrying dropped or stalled connections with a short
 /// back-off. Only tries that fetch nothing count towards giving up.
@@ -570,8 +587,9 @@ pub(crate) fn download_resumable(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(f32),
 ) -> Result<()> {
+    let resolved = resolve_hf_mirror(url);
     let cap = std::time::Duration::from_secs(REQUEST_SECONDS);
-    download_resumable_capped(url, part, size_hint, cancel, on_progress, cap)
+    download_resumable_capped(&resolved, part, size_hint, cancel, on_progress, cap)
 }
 
 fn download_resumable_capped(
@@ -609,7 +627,10 @@ fn download_resumable_capped(
             std::thread::sleep(Duration::from_secs(wait));
         }
         let have = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
-        let mut request = agent.get(url);
+        let mut request = agent
+            .get(url)
+            .header("User-Agent", concat!("Orttaai/", env!("CARGO_PKG_VERSION")))
+            .header("Accept-Encoding", "identity");
         if have > 0 {
             request = request.header("Range", format!("bytes={have}-"));
         }
@@ -617,6 +638,16 @@ fn download_resumable_capped(
             Ok(r) => r,
             // Nothing left to fetch: the earlier attempt got it all.
             Err(ureq::Error::StatusCode(416)) if have > 0 => return Ok(()),
+            Err(ureq::Error::StatusCode(403)) => {
+                return Err(CoreError::Download(
+                    "Access denied by firewall or proxy (HTTP 403). Check network rules for huggingface.co and *.hf.co.".into(),
+                ));
+            }
+            Err(ureq::Error::StatusCode(407)) => {
+                return Err(CoreError::Download(
+                    "Proxy authentication required (HTTP 407). Sign in to your corporate proxy and try again.".into(),
+                ));
+            }
             Err(e) => {
                 last_error = e.to_string();
                 failures += 1;
@@ -624,6 +655,17 @@ fn download_resumable_capped(
                 continue;
             }
         };
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if content_type.contains("text/html") && !url.to_ascii_lowercase().ends_with(".html") {
+            return Err(CoreError::Download(
+                "Network returned a web page instead of the model file (Wi-Fi sign-in or corporate firewall block). Check access to huggingface.co and *.hf.co.".into(),
+            ));
+        }
         let resumed = response.status().as_u16() == 206;
         let length = response
             .headers()

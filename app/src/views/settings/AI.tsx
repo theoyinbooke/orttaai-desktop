@@ -57,10 +57,12 @@ export default function AISettings() {
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [pulls, setPulls] = useState<Record<string, PullEvent>>({});
   const [s1, setS1] = useState<S1MiniStatus | null>(null);
+  const [v3, setV3] = useState<S1MiniStatus | null>(null);
   const [warming, setWarming] = useState(false);
   const [warmNote, setWarmNote] = useState<{ ok: boolean; text: string } | null>(null);
   const [installNote, setInstallNote] = useState<{ ok: boolean; text: string } | null>(null);
   const [s1Error, setS1Error] = useState<string | null>(null);
+  const [v3Error, setV3Error] = useState<string | null>(null);
   const [request, setRequest] = useState<DownloadRequest | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
@@ -86,6 +88,7 @@ export default function AISettings() {
       setChecking(false);
     }
     ai.s1Status().then(setS1).catch(() => {});
+    ai.polishProV3Status().then(setV3).catch(() => {});
     return st;
   }, []);
 
@@ -106,6 +109,8 @@ export default function AISettings() {
       delete afterPull.current[p.model];
       if (p.purpose === "s1-mini") {
         if (p.error) setS1Error(p.error);
+      } else if (p.purpose === "polish-pro-v3") {
+        if (p.error) setV3Error(p.error);
       } else if (p.purpose === "Semantic memory") {
         if (p.error) setDownloadError(`Couldn't download ${p.model}: ${p.error}`);
       } else {
@@ -127,8 +132,11 @@ export default function AISettings() {
   const reachable = status ? status.reachable : null;
   const recommendedDownload = provider === "lm_studio" ? RECOMMENDED_EMBEDDING_LM : RECOMMENDED_EMBEDDING;
   const semanticPull = Object.values(pulls).find((p) => p.purpose === "Semantic memory");
-  const installPulls = Object.values(pulls).filter((p) => p.purpose !== "s1-mini" && p.purpose !== "Semantic memory");
+  const installPulls = Object.values(pulls).filter(
+    (p) => p.purpose !== "s1-mini" && p.purpose !== "polish-pro-v3" && p.purpose !== "Semantic memory",
+  );
   const s1Pull = s1 ? pulls[s1.download] : undefined;
+  const v3Pull = v3 ? pulls[v3.download] : undefined;
   const pulling = Object.values(pulls).some((p) => !p.done);
 
   const pull = (model: string, purpose: string, select?: Partial<Settings>, then?: () => void) => {
@@ -288,6 +296,7 @@ export default function AISettings() {
             value={settings.polish_engine}
             onChange={(v) => save({ polish_engine: v })}
             options={[
+              { value: "polish_pro_v3", label: "OrttaKey Polish Pro v3" },
               { value: "s1_mini", label: "S1-mini" },
               { value: "local_llm", label: "Local LLM server" },
             ]}
@@ -329,9 +338,28 @@ export default function AISettings() {
             />
             <MFootnote>{polishRecommendation(settings)}</MFootnote>
           </>
+        ) : settings.polish_engine === "polish_pro_v3" ? (
+          <BuiltInPolishRow
+            title="OrttaKey Polish Pro v3"
+            description="A fast 473M model (32k vocab) trained for dictation clean-up, styles, voice edits, and personal vocabulary hints ([Words:]): removes fillers, resolves self-corrections, and preserves numbers and names."
+            defaultBytes={291_122_848}
+            status={v3}
+            pull={v3Pull}
+            error={v3Error}
+            onDismissError={() => setV3Error(null)}
+            onInstall={() => {
+              setV3Error(null);
+              ai.polishProV3Install()
+                .then(() => ai.polishProV3Status().then(setV3))
+                .catch((e) => setV3Error(String(e)));
+            }}
+          />
         ) : (
-          <S1MiniRow
-            s1={s1}
+          <BuiltInPolishRow
+            title="S1-mini"
+            description="A 0.6B model trained only to clean up dictation: it removes fillers, resolves self-corrections, punctuates and writes lists, without rewriting what you said."
+            defaultBytes={484_219_808}
+            status={s1}
             pull={s1Pull}
             error={s1Error}
             onDismissError={() => setS1Error(null)}
@@ -698,50 +726,53 @@ function DownloadRow({
   );
 }
 
-/** S1-mini: its download, whether it's ready, and the credit its licence asks for. */
-function S1MiniRow({
-  s1,
+/** Built-in polish model (OrttaKey Polish Pro v3 or S1-mini): download, status, and licence note. */
+function BuiltInPolishRow({
+  title,
+  description,
+  defaultBytes,
+  status,
   pull,
   error,
   onDismissError,
   onInstall,
 }: {
-  s1: S1MiniStatus | null;
+  title: string;
+  description: string;
+  defaultBytes: number;
+  status: S1MiniStatus | null;
   pull?: PullEvent;
   error: string | null;
   onDismissError: () => void;
   onInstall: () => void;
 }) {
-  const downloading = Boolean((pull && !pull.done) || s1?.downloading);
-  const size = formatBytes(s1?.size ?? 484_219_808);
+  const downloading = Boolean((pull && !pull.done) || status?.downloading);
+  const size = formatBytes(status?.size ?? defaultBytes);
   return (
     <>
-      <MRow
-        title="S1-mini"
-        info={`A 0.6B model trained only to clean up dictation: it removes fillers, resolves self-corrections, punctuates and writes lists, without rewriting what you said. Downloaded once, ${size}.`}
-      >
-        {!s1 ? (
+      <MRow title={title} info={`${description} Downloaded once, ${size}.`}>
+        {!status ? (
           <Spinner size={13} />
-        ) : s1.installed ? (
+        ) : status.installed ? (
           <span className="mset-ready">
             <Glyph name="checkCircleFill" size={11} /> Ready
           </span>
         ) : downloading ? (
           <span className="mset-caption text2 mset-tabular">{pull?.fraction != null ? `${Math.round(pull.fraction * 100)}%` : <Spinner size={12} />}</span>
         ) : (
-          <MButton kind="primary" disabled={!s1.reachable} onClick={onInstall}>
+          <MButton kind="primary" disabled={!status.reachable} onClick={onInstall}>
             Download {size}
           </MButton>
         )}
       </MRow>
-      {pull && !pull.done && <MProgress label={`Downloading S1-mini… ${Math.round((pull.fraction ?? 0) * 100)}%`} fraction={pull.fraction} />}
-      {s1 && !s1.reachable && <MNotice kind="error">{s1.message}</MNotice>}
+      {pull && !pull.done && <MProgress label={`Downloading ${title}… ${Math.round((pull.fraction ?? 0) * 100)}%`} fraction={pull.fraction} />}
+      {status && !status.reachable && <MNotice kind="error">{status.message}</MNotice>}
       {error && (
         <MNotice kind="error" onDismiss={onDismissError}>
-          S1-mini couldn't start: {error}
+          {title} couldn't start: {error}
         </MNotice>
       )}
-      {s1 && <MFootnote>{s1.credit}</MFootnote>}
+      {status && <MFootnote>{status.credit}</MFootnote>}
     </>
   );
 }

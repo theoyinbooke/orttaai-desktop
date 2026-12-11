@@ -595,7 +595,11 @@ export default function ExpressCard({ onShowPolishSettings }: { onShowPolishSett
 
 
   const polishModel =
-    settings.polish_engine === "s1_mini" ? `S1-mini on ${providerName}` : `${settings.polish_model} on ${providerName}`;
+    settings.polish_engine === "polish_pro_v3"
+      ? `OrttaKey Polish Pro v3 on ${providerName}`
+      : settings.polish_engine === "s1_mini"
+        ? `S1-mini on ${providerName}`
+        : `${settings.polish_model} on ${providerName}`;
   const polishStatus = settings.polish_enabled ? `Polishes with ${polishModel}.` : `Off. When on, polishes with ${polishModel}.`;
 
   const chip = downloading ? (

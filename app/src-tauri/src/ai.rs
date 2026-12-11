@@ -281,6 +281,15 @@ pub async fn ai_warm_models() -> Result<Vec<WarmResult>, String> {
         if s.polish_enabled {
             match s.polish_engine {
                 PolishEngine::LocalLlm => models.push(PolishOptions::from_settings(&s).model),
+                PolishEngine::PolishProV3 => {
+                    let names: Vec<String> = client
+                        .list_models()
+                        .map(|m| m.into_iter().map(|m| m.name).collect())
+                        .unwrap_or_default();
+                    if let Some(m) = catalog::installed_polish_pro_v3(&names) {
+                        models.push(m);
+                    }
+                }
                 PolishEngine::S1Mini => {
                     let names: Vec<String> = client
                         .list_models()
@@ -371,6 +380,48 @@ pub fn s1_mini_install(app: AppHandle) -> Result<(), String> {
     )
 }
 
+#[tauri::command(rename_all = "snake_case")]
+pub async fn polish_pro_v3_status() -> Result<S1MiniStatus, String> {
+    blocking(|| {
+        let s = settings();
+        let client = client_from_settings(&s);
+        let health = client.health();
+        let model = catalog::installed_polish_pro_v3(&health.models);
+        let download = catalog::polish_pro_v3_download(s.llm_provider);
+        let name = llm::provider_display_name(s.llm_provider);
+        let message = if !health.reachable {
+            format!("Start {name} to install and run OrttaKey Polish Pro v3.")
+        } else if let Some(m) = &model {
+            format!("Installed on {name} as {m}.")
+        } else {
+            format!("{name} downloads OrttaKey Polish Pro v3 from Hugging Face and serves it on this computer.")
+        };
+        Ok(S1MiniStatus {
+            provider_name: name.into(),
+            reachable: health.reachable,
+            installed: model.is_some(),
+            downloading: state().pulls.lock().unwrap().contains(&download),
+            model,
+            download,
+            size: catalog::POLISH_PRO_V3_BYTES,
+            credit: catalog::POLISH_PRO_V3_CREDIT.into(),
+            message,
+        })
+    })
+    .await
+}
+
+/// One-click OrttaKey Polish Pro v3 install (Ollama `hf.co/…:orttakey-polish-pro-v3-q4_k_m` pull / LM Studio download).
+#[tauri::command(rename_all = "snake_case")]
+pub fn polish_pro_v3_install(app: AppHandle) -> Result<(), String> {
+    let s = settings();
+    spawn_pull(
+        app,
+        catalog::polish_pro_v3_download(s.llm_provider),
+        "polish-pro-v3".into(),
+    )
+}
+
 // ---- Polish + voice edit previews ---------------------------------------------
 
 /// Polish `text` with the current settings (Settings → "Try it").
@@ -407,12 +458,26 @@ pub async fn ai_rewrite_selection(
 ) -> Result<String, String> {
     blocking(move || {
         let s = settings();
-        let opts = edit::EditOptions::from_settings(&s);
-        edit::rewrite_selection(
-            client_from_settings(&s).as_ref(),
+        let client = client_from_settings(&s);
+        let mut opts = edit::EditOptions::from_settings(&s);
+        if s.polish_engine == PolishEngine::PolishProV3 {
+            if let Ok(models) = client.list_models() {
+                let names: Vec<String> = models.into_iter().map(|m| m.name).collect();
+                if let Some(v3) = catalog::installed_polish_pro_v3(&names) {
+                    opts.model = v3;
+                    opts.word_hints = store()
+                        .and_then(|st| st.list_dictionary().map_err(err))
+                        .map(|d| d.into_iter().filter(|e| e.is_active).map(|e| e.target).collect())
+                        .unwrap_or_default();
+                }
+            }
+        }
+        edit::rewrite_selection_with_hints(
+            client.as_ref(),
             &opts.model,
             &selection,
             &instruction,
+            &opts.word_hints,
             opts.timeout_ms,
             opts.max_chars,
         )

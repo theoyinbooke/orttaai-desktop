@@ -69,7 +69,7 @@ export type Settings = {
   ollama_endpoint: string;
   lmstudio_endpoint: string;
   polish_enabled: boolean;
-  polish_engine: "s1_mini" | "local_llm";
+  polish_engine: "polish_pro_v3" | "s1_mini" | "local_llm";
   polish_model: string;
   polish_timeout_ms: number;
   polish_max_chars: number;

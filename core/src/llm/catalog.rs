@@ -103,6 +103,49 @@ pub fn recommended_embedding_download(p: LlmProvider) -> &'static str {
     }
 }
 
+// ---- OrttaKey Polish Pro v3 -------------------------------------------------
+
+/// OrttaKey Polish Pro v3 (Qwen3-0.6B 28L, 32k vocab, Q4_K_M with in-domain
+/// imatrix, Apache 2.0), the Hugging Face repository shared across platforms.
+pub const POLISH_PRO_V3_REPO: &str = "theoyinbooke/orttakey-polish-pro-GGUF";
+/// Exact GGUF tag for Ollama so `hf.co` resolves v3 (291 MB) rather than
+/// legacy v2 (1.11 GB) in the same repository.
+pub const POLISH_PRO_V3_OLLAMA_TAG: &str = "orttakey-polish-pro-v3-q4_k_m";
+/// Exact filename in the Hugging Face repository.
+pub const POLISH_PRO_V3_FILE: &str = "orttakey-polish-pro-v3-q4_k_m.gguf";
+/// Download size of `orttakey-polish-pro-v3-q4_k_m.gguf`.
+pub const POLISH_PRO_V3_BYTES: u64 = 291_122_848;
+/// Credit and license note.
+pub const POLISH_PRO_V3_CREDIT: &str =
+    "OrttaKey Polish Pro v3 (Qwen3-0.6B 28L, 32k vocab, Apache 2.0). Runs on your own computer through your local AI server (requires llama.cpp b11552+ for 32k vocab parity).";
+
+/// Ollama pulls the exact v3 GGUF from Hugging Face without colliding with v2.
+pub fn polish_pro_v3_ollama_model() -> String {
+    format!("hf.co/{POLISH_PRO_V3_REPO}:{POLISH_PRO_V3_OLLAMA_TAG}")
+}
+
+/// What to ask the provider to download for OrttaKey Polish Pro v3.
+pub fn polish_pro_v3_download(p: LlmProvider) -> String {
+    match p {
+        LlmProvider::Ollama => polish_pro_v3_ollama_model(),
+        LlmProvider::LmStudio => format!("https://huggingface.co/{POLISH_PRO_V3_REPO}"),
+    }
+}
+
+/// True when `model` refers to OrttaKey Polish Pro v3 (never matches legacy v2).
+pub fn is_polish_pro_v3_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.contains("polish-pro-v3") || (lower.contains("polish-pro") && lower.contains("v3"))
+}
+
+/// The installed OrttaKey Polish Pro v3, under whatever name the server gave it.
+pub fn installed_polish_pro_v3(installed: &[String]) -> Option<String> {
+    installed
+        .iter()
+        .find(|m| is_polish_pro_v3_model(m))
+        .cloned()
+}
+
 // ---- S1-mini ----------------------------------------------------------------
 
 /// S1-mini by Superwhisper (Qwen3 0.6B fine-tuned for dictation clean-up,
@@ -173,5 +216,26 @@ mod tests {
             Some("hf.co/superwhisper/s1-mini-GGUF:Q4_K_M")
         );
         assert!(installed_s1_mini(&installed[..1]).is_none());
+    }
+
+    #[test]
+    fn polish_pro_v3_names() {
+        assert_eq!(
+            polish_pro_v3_ollama_model(),
+            "hf.co/theoyinbooke/orttakey-polish-pro-GGUF:orttakey-polish-pro-v3-q4_k_m"
+        );
+        assert!(
+            polish_pro_v3_download(LlmProvider::LmStudio).starts_with("https://huggingface.co/")
+        );
+        let installed = vec![
+            "hf.co/theoyinbooke/orttakey-polish-pro-GGUF:Q4_K_M".to_string(),
+            "hf.co/theoyinbooke/orttakey-polish-pro-GGUF:orttakey-polish-pro-v3-q4_k_m".to_string(),
+        ];
+        assert!(!is_polish_pro_v3_model(&installed[0]));
+        assert_eq!(
+            installed_polish_pro_v3(&installed).as_deref(),
+            Some("hf.co/theoyinbooke/orttakey-polish-pro-GGUF:orttakey-polish-pro-v3-q4_k_m")
+        );
+        assert!(installed_polish_pro_v3(&installed[..1]).is_none());
     }
 }
