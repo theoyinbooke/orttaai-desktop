@@ -290,7 +290,7 @@ export default function AISettings() {
         <MDivider />
         <MRow
           title="Polish Engine"
-          info="S1-mini is a small model trained only to clean up dictation, served by your local AI server. The local LLM server uses the model you pick below."
+          info="OrttaKey Polish Pro v3 (291 MB) handles dictation clean-up, styles, personal words, and voice editing in one model. S1-mini cleans up dictation only. Local LLM server uses any model you pick below."
         >
           <Select
             value={settings.polish_engine}
