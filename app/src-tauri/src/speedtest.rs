@@ -213,16 +213,17 @@ fn measure(app: &AppHandle) -> Result<SpeedTestResult, String> {
         if dir.join("joint.onnx").is_file() {
             if let Some(best) = speedtest::fastest(&trials) {
                 let usual = trials.iter().find(|t| t.0 == best).map(|t| t.1);
-                let timed = ExpressTranscriber::from_dir_with(&dir, best as i32, true).and_then(|t| {
-                    t.set_word_boost_terms(&boost);
-                    speedtest::time_decode(
-                        |s| {
-                            t.discard_prepared_word_boost();
-                            t.transcribe(s, &opts).map(|_| ())
-                        },
-                        &samples,
-                    )
-                });
+                let timed =
+                    ExpressTranscriber::from_dir_with(&dir, best as i32, true).and_then(|t| {
+                        t.set_word_boost_terms(&boost);
+                        speedtest::time_decode(
+                            |s| {
+                                t.discard_prepared_word_boost();
+                                t.transcribe(s, &opts).map(|_| ())
+                            },
+                            &samples,
+                        )
+                    });
                 match (usual, timed) {
                     (Some(usual), Ok(took)) => {
                         int8_math_ms = Some(took.as_millis() as u64);

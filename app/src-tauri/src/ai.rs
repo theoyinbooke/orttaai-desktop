@@ -467,7 +467,12 @@ pub async fn ai_rewrite_selection(
                     opts.model = v3;
                     opts.word_hints = store()
                         .and_then(|st| st.list_dictionary().map_err(err))
-                        .map(|d| d.into_iter().filter(|e| e.is_active).map(|e| e.target).collect())
+                        .map(|d| {
+                            d.into_iter()
+                                .filter(|e| e.is_active)
+                                .map(|e| e.target)
+                                .collect()
+                        })
                         .unwrap_or_default();
                 }
             }

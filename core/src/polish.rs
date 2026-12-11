@@ -163,7 +163,11 @@ pub mod polish_pro_v3 {
                 unique.push(trimmed.to_string());
             }
         }
-        unique.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+        unique.sort_by(|a, b| {
+            a.to_lowercase()
+                .cmp(&b.to_lowercase())
+                .then_with(|| a.cmp(b))
+        });
         let mut picked = Vec::new();
         let mut chars = 0usize;
         for term in unique {
@@ -185,7 +189,9 @@ pub mod polish_pro_v3 {
         } else {
             format!(" [Words: {}]", hints.join(", "))
         };
-        format!("[Task: polish] [Styling: {style}] [Structure: lists] [Context: general]{words_suffix}")
+        format!(
+            "[Task: polish] [Styling: {style}] [Structure: lists] [Context: general]{words_suffix}"
+        )
     }
 
     pub fn edit_control_line(word_hints: &[String]) -> String {
@@ -213,7 +219,10 @@ pub mod polish_pro_v3 {
     pub fn edit_prompt(selection: &str, request: &str, word_hints: &[String]) -> String {
         let system = edit_instructions();
         let control = edit_control_line(word_hints);
-        chat_prompt(&system, &format!("{control}\n{selection}\n\nRequest: {request}"))
+        chat_prompt(
+            &system,
+            &format!("{control}\n{selection}\n\nRequest: {request}"),
+        )
     }
 }
 
@@ -1597,15 +1606,26 @@ mod tests {
         assert!(v3.contains(polish_pro_v3::FORMAL_SUFFIX));
         assert!(v3.contains("[Task: polish] [Styling: formal]"));
         assert!(v3.contains("[Words: Orttaai]"));
-        let v3_edit = polish_pro_v3::edit_prompt("we ship friday", "make it formal", &["Orttaai".into()]);
+        let v3_edit =
+            polish_pro_v3::edit_prompt("we ship friday", "make it formal", &["Orttaai".into()]);
         assert!(v3_edit.contains(polish_pro_v3::EDIT_SUFFIX));
         assert!(v3_edit.contains("[Task: edit] [Styling: as-is] [Structure: lists] [Context: general] [Words: Orttaai]\nwe ship friday\n\nRequest: make it formal"));
         assert!(matches!(
-            check_with_hints("We tested Arhbit today.", "we tested orbit today", &[], &["Arhbit".into()]),
+            check_with_hints(
+                "We tested Arhbit today.",
+                "we tested orbit today",
+                &[],
+                &["Arhbit".into()]
+            ),
             Verdict::Accepted(_)
         ));
         assert!(matches!(
-            check_with_hints("We tested UnknownName today.", "we tested orbit today", &[], &["Arhbit".into()]),
+            check_with_hints(
+                "We tested UnknownName today.",
+                "we tested orbit today",
+                &[],
+                &["Arhbit".into()]
+            ),
             Verdict::Rejected(Reason::InventedWords(_))
         ));
         assert_eq!(recommended_minimum_timeout_ms("gemma4:e2b"), 2_500);

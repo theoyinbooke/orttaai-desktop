@@ -280,62 +280,70 @@ pub fn recommended_minimum_timeout_ms(model: &str) -> u64 {
 /// invents text: an empty/oversized selection, a missing instruction, a
 /// failed request or a rejected answer is an error. An answer identical to
 /// the selection comes back as `Ok(selection)` (nothing to inject).
-    pub fn rewrite_selection(
-        client: &dyn LlmClient,
-        model: &str,
-        selection: &str,
-        instruction: &str,
-        timeout_ms: u64,
-        max_chars: usize,
-    ) -> Result<String> {
-        rewrite_selection_with_hints(client, model, selection, instruction, &[], timeout_ms, max_chars)
-    }
+pub fn rewrite_selection(
+    client: &dyn LlmClient,
+    model: &str,
+    selection: &str,
+    instruction: &str,
+    timeout_ms: u64,
+    max_chars: usize,
+) -> Result<String> {
+    rewrite_selection_with_hints(
+        client,
+        model,
+        selection,
+        instruction,
+        &[],
+        timeout_ms,
+        max_chars,
+    )
+}
 
-    /// Like [`rewrite_selection`], using OrttaKey Polish Pro v3's `[Task: edit]`
-    /// raw prompt and optional `[Words:]` hints whenever `model` is Polish Pro v3.
-    pub fn rewrite_selection_with_hints(
-        client: &dyn LlmClient,
-        model: &str,
-        selection: &str,
-        instruction: &str,
-        word_hints: &[String],
-        timeout_ms: u64,
-        max_chars: usize,
-    ) -> Result<String> {
-        let selection = selection.trim();
-        let instruction = instruction.trim();
-        if selection.is_empty() {
-            return Err(CoreError::Llm("Select text first".into()));
-        }
-        if instruction.is_empty() {
-            return Err(CoreError::Llm("Didn't catch an instruction".into()));
-        }
-        if selection.chars().count() > max_chars {
-            return Err(CoreError::Llm("Selection too long to edit".into()));
-        }
-        let model = model.trim();
-        if model.is_empty() {
-            return Err(CoreError::Llm("No edit model configured".into()));
-        }
-        let opts = ChatOptions {
-            temperature: Some(0.0),
-            think: Some(false),
-            max_tokens: Some(num_predict_tokens(selection.chars().count())),
-            timeout_ms: Some(timeout_ms.max(recommended_minimum_timeout_ms(model))),
-            ..ChatOptions::model(model)
-        };
-        let request = if crate::llm::catalog::is_polish_pro_v3_model(model) {
-            GenerateRequest::raw(
-                crate::polish::polish_pro_v3::edit_prompt(selection, instruction, word_hints),
-                crate::polish::polish_pro_v3::STOP,
-            )
-        } else {
-            GenerateRequest::new(edit_prompt(selection, instruction))
-        };
-        let raw = client.generate(&request, &opts)?;
-        sanitize_edit_output(&raw, selection, instruction)
-            .ok_or_else(|| CoreError::Llm("Couldn't apply the edit".into()))
+/// Like [`rewrite_selection`], using OrttaKey Polish Pro v3's `[Task: edit]`
+/// raw prompt and optional `[Words:]` hints whenever `model` is Polish Pro v3.
+pub fn rewrite_selection_with_hints(
+    client: &dyn LlmClient,
+    model: &str,
+    selection: &str,
+    instruction: &str,
+    word_hints: &[String],
+    timeout_ms: u64,
+    max_chars: usize,
+) -> Result<String> {
+    let selection = selection.trim();
+    let instruction = instruction.trim();
+    if selection.is_empty() {
+        return Err(CoreError::Llm("Select text first".into()));
     }
+    if instruction.is_empty() {
+        return Err(CoreError::Llm("Didn't catch an instruction".into()));
+    }
+    if selection.chars().count() > max_chars {
+        return Err(CoreError::Llm("Selection too long to edit".into()));
+    }
+    let model = model.trim();
+    if model.is_empty() {
+        return Err(CoreError::Llm("No edit model configured".into()));
+    }
+    let opts = ChatOptions {
+        temperature: Some(0.0),
+        think: Some(false),
+        max_tokens: Some(num_predict_tokens(selection.chars().count())),
+        timeout_ms: Some(timeout_ms.max(recommended_minimum_timeout_ms(model))),
+        ..ChatOptions::model(model)
+    };
+    let request = if crate::llm::catalog::is_polish_pro_v3_model(model) {
+        GenerateRequest::raw(
+            crate::polish::polish_pro_v3::edit_prompt(selection, instruction, word_hints),
+            crate::polish::polish_pro_v3::STOP,
+        )
+    } else {
+        GenerateRequest::new(edit_prompt(selection, instruction))
+    };
+    let raw = client.generate(&request, &opts)?;
+    sanitize_edit_output(&raw, selection, instruction)
+        .ok_or_else(|| CoreError::Llm("Couldn't apply the edit".into()))
+}
 
 // ---- Instructions spoken on the dictation shortcut --------------------------
 
