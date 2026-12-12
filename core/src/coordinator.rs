@@ -1880,7 +1880,7 @@ impl DictationCoordinator {
         if let Some(live) = live {
             if live.mode() == crate::live::LiveMode::Segments {
                 let segments = live.finish_segments();
-                if let Some(text) = self.join_segments(samples, segments, early.take())? {
+                if let Some(text) = self.join_segments(samples, segments, early.take(), opts)? {
                     return Ok(text);
                 }
                 tracing::info!("live segments didn't join; decoding the whole recording");
@@ -1939,6 +1939,7 @@ impl DictationCoordinator {
         samples: &[f32],
         segments: crate::live::Segments,
         early: Option<crate::live::EarlyDecode>,
+        opts: &DecodeOptions,
     ) -> Result<Option<String>> {
         use crate::live::{Early, FAINT_ENERGY_FLOOR};
         if segments.failed || segments.covered > samples.len() {
@@ -1947,9 +1948,13 @@ impl DictationCoordinator {
         let covered = segments.covered;
         let tail = &samples[covered..];
         let joined = segments.joined;
+        // The tail is decoded like the segments before it: in the dictation's
+        // language, without a prompt (see `live::live_options`).
+        let mut unprompted = opts.clone();
+        unprompted.initial_prompt = None;
         let decode = |start: usize| -> Option<crate::transcription::RawDecode> {
             let offset = start as f32 / TARGET_SAMPLE_RATE as f32;
-            match self.transcriber.decode_raw(&samples[start..]) {
+            match self.transcriber.decode_raw(&samples[start..], &unprompted) {
                 Ok(raw) => Some(crate::stitch::shifted(raw, offset)),
                 Err(e) => {
                     tracing::warn!("the tail after the live segments didn't decode: {e}");
@@ -2012,7 +2017,7 @@ impl DictationCoordinator {
     /// Whisper's speculative tail). One at a time; the next pause after more
     /// speech starts a fresh one.
     fn poll_early_decode(&mut self) {
-        if self.kind != SessionKind::Dictation {
+        if self.kind != SessionKind::Dictation || !self.transcriber.supports_cancel() {
             return;
         }
         // A decode the speaker has talked past is stopped now rather than at
@@ -2077,6 +2082,7 @@ impl DictationCoordinator {
                 window,
                 pause,
                 &self.transcriber,
+                &self.options,
             );
             return;
         }

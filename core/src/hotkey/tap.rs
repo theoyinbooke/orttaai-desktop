@@ -57,9 +57,148 @@ impl TapDetector {
     }
 }
 
+/// Decides whether a press of the Windows Copilot key (`LWin + LShift + F23`)
+/// was a clean tap.
+///
+/// Modern Windows laptops (e.g. Surface Laptop Ultra) replaced the physical
+/// Right Ctrl key with a Copilot key whose firmware emits `LWin` down,
+/// `LShift` down, `F23` down, then releases them in reverse order. When
+/// `F23` arrives while `LWin + LShift` are held (and no other modifiers are
+/// held), the hook swallows `F23` so Windows never opens Copilot and reports
+/// a tap on release.
+#[derive(Debug, Default)]
+pub struct CopilotTapDetector {
+    inner: TapDetector,
+    active: bool,
+}
+
+/// Outcome of a `VK_F23` event handled by [`CopilotTapDetector`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopilotEvent {
+    /// Swallow `VK_F23` so Windows doesn't launch Copilot.
+    pub swallow: bool,
+    /// Fire the dictation toggle callback.
+    pub tapped: bool,
+}
+
+impl CopilotTapDetector {
+    /// Handle `VK_F23` going down. `chord_ok` is true when `LWin` and `LShift`
+    /// are held and no other modifier (`Ctrl`, `Alt`, `RWin`, `RShift`) is.
+    pub fn f23_down(&mut self, chord_ok: bool, at_ms: u32) -> CopilotEvent {
+        if self.active {
+            // Auto-repeat while holding the Copilot key: keep swallowing F23.
+            self.inner.key_down(false, at_ms);
+            return CopilotEvent {
+                swallow: true,
+                tapped: false,
+            };
+        }
+        if !chord_ok {
+            return CopilotEvent {
+                swallow: false,
+                tapped: false,
+            };
+        }
+        self.active = true;
+        self.inner.key_down(false, at_ms);
+        CopilotEvent {
+            swallow: true,
+            tapped: false,
+        }
+    }
+
+    /// Handle `VK_F23` going up.
+    pub fn f23_up(&mut self, at_ms: u32) -> CopilotEvent {
+        if !std::mem::take(&mut self.active) {
+            return CopilotEvent {
+                swallow: false,
+                tapped: false,
+            };
+        }
+        CopilotEvent {
+            swallow: true,
+            tapped: self.inner.key_up(at_ms),
+        }
+    }
+
+    /// Any non-Copilot key (anything other than `LWin`, `LShift`, `F23`) or
+    /// mouse click while the Copilot key is down spoils the tap.
+    pub fn other_input(&mut self) {
+        if self.active {
+            self.inner.other_input();
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copilot_quick_tap_swallows_f23_and_fires() {
+        let mut d = CopilotTapDetector::default();
+        assert_eq!(
+            d.f23_down(true, 1_000),
+            CopilotEvent {
+                swallow: true,
+                tapped: false,
+            }
+        );
+        assert_eq!(
+            d.f23_up(1_120),
+            CopilotEvent {
+                swallow: true,
+                tapped: true,
+            }
+        );
+    }
+
+    #[test]
+    fn copilot_ignores_plain_f23_without_win_shift() {
+        let mut d = CopilotTapDetector::default();
+        assert_eq!(
+            d.f23_down(false, 1_000),
+            CopilotEvent {
+                swallow: false,
+                tapped: false,
+            }
+        );
+        assert_eq!(
+            d.f23_up(1_050),
+            CopilotEvent {
+                swallow: false,
+                tapped: false,
+            }
+        );
+    }
+
+    #[test]
+    fn copilot_hold_and_other_input_do_not_tap_but_still_swallow_f23() {
+        let mut d = CopilotTapDetector::default();
+        assert!(d.f23_down(true, 0).swallow);
+        assert!(d.f23_down(true, 40).swallow); // auto-repeat
+        assert_eq!(
+            d.f23_up(600),
+            CopilotEvent {
+                swallow: true,
+                tapped: false,
+            }
+        );
+
+        assert!(d.f23_down(true, 1_000).swallow);
+        d.other_input();
+        assert_eq!(
+            d.f23_up(1_080),
+            CopilotEvent {
+                swallow: true,
+                tapped: false,
+            }
+        );
+    }
 
     #[test]
     fn a_quick_press_on_its_own_is_a_tap() {

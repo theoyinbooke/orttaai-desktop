@@ -33,6 +33,10 @@ type DiscoveredMac = {
   linking: boolean;
 };
 
+// Discovery keeps replies with the same id but another fingerprint apart, so a
+// Mac is its id and fingerprint together.
+const macKey = (m: DiscoveredMac) => `${m.macDeviceId}:${m.fingerprint}`;
+
 type DeviceView = {
   deviceId: string;
   name: string;
@@ -366,23 +370,26 @@ function LinkCard({ onLinked }: { onLinked: (macName: string) => void }) {
               paste the Mac's link below.
             </div>
           )}
-          {macs.map((m) => (
-            <button
-              key={m.macDeviceId}
-              type="button"
-              role="option"
-              aria-selected={chosen?.macDeviceId === m.macDeviceId}
-              className={`dv-mac ${chosen?.macDeviceId === m.macDeviceId ? "selected" : ""}`}
-              onClick={() => setChosen(m)}
-            >
-              <Icon name="laptop" size={18} />
-              <span className="dv-mac-text">
-                <span className="dv-mac-name">{m.name}</span>
-                <span className="dv-mac-hint">{m.linking ? "Ready to link" : "Open Link a Device on this Mac"}</span>
-              </span>
-              {chosen?.macDeviceId === m.macDeviceId && <Icon name="check" size={16} className="dv-mac-check" />}
-            </button>
-          ))}
+          {macs.map((m) => {
+            const selected = chosen !== null && macKey(chosen) === macKey(m);
+            return (
+              <button
+                key={macKey(m)}
+                type="button"
+                role="option"
+                aria-selected={selected}
+                className={`dv-mac ${selected ? "selected" : ""}`}
+                onClick={() => setChosen(m)}
+              >
+                <Icon name="laptop" size={18} />
+                <span className="dv-mac-text">
+                  <span className="dv-mac-name">{m.name}</span>
+                  <span className="dv-mac-hint">{m.linking ? "Ready to link" : "Open Link a Device on this Mac"}</span>
+                </span>
+                {selected && <Icon name="check" size={16} className="dv-mac-check" />}
+              </button>
+            );
+          })}
         </div>
 
         {chosen && (

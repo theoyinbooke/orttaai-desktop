@@ -95,6 +95,10 @@ pub async fn reset_app_data(app: AppHandle) -> Result<(), String> {
         crate::express_cmds::express_cancel(spec.id.to_string());
     }
     crate::express_cmds::express_cancel(express::WORD_BOOST_ID.to_string());
+    // The built-in Polish engine runs from the models folder's `polish`
+    // folder: stop it so that folder can go (Windows keeps a running program
+    // and its open model from being deleted).
+    orttaai_core::llm::embedded::shutdown();
 
     let store = Store::open_default().map_err(err)?;
     store.reset_all().map_err(err)?;

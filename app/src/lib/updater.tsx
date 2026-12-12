@@ -10,7 +10,7 @@
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { useEvent } from "./api";
+import { call, useEvent } from "./api";
 import { useSettings } from "./settings";
 import { useToast } from "../ui";
 
@@ -85,6 +85,9 @@ function useUpdater(autoDownload: boolean) {
     if (!u) return;
     setPhase({ kind: "installing", version: u.version });
     try {
+      // Stop the built-in Polish engine first: on Windows the installer ends
+      // the app without its normal shutdown. A failure here never blocks the update.
+      await call("prepare_update_install").catch(() => undefined);
       await u.install();
       await relaunch();
     } catch (e) {

@@ -126,6 +126,41 @@ pub struct Output {
     pub data: Vec<f32>,
 }
 
+/// An int64 output, copied out of ONNX Runtime.
+#[derive(Debug, Clone)]
+pub struct OutputI64 {
+    #[allow(dead_code)]
+    pub shape: Vec<usize>,
+    pub data: Vec<i64>,
+}
+
+/// A typed tensor output from [`Session::run_typed`].
+#[derive(Debug, Clone)]
+pub enum TensorOutput {
+    F32(Output),
+    I64(OutputI64),
+}
+
+impl TensorOutput {
+    pub fn into_f32(self) -> Result<Output> {
+        match self {
+            Self::F32(o) => Ok(o),
+            Self::I64(_) => Err(CoreError::Transcription(
+                "Express model: expected float32 output tensor".into(),
+            )),
+        }
+    }
+
+    pub fn into_i64(self) -> Result<OutputI64> {
+        match self {
+            Self::I64(o) => Ok(o),
+            Self::F32(_) => Err(CoreError::Transcription(
+                "Express model: expected int64 output tensor".into(),
+            )),
+        }
+    }
+}
+
 /// A loaded model. Runs are thread-safe in ONNX Runtime.
 pub struct Session {
     api: &'static ort::OrtApi,
@@ -185,6 +220,10 @@ impl Session {
                         ),
                     )?;
                 }
+                // Opportunistically attach a GPU execution provider (DirectML on
+                // Windows, CUDA on NVIDIA) when the linked ONNX Runtime supports
+                // it, falling back silently to CPU if unavailable.
+                try_append_gpu_provider(api, options);
                 check(
                     api,
                     (api.CreateSession)(env, path.as_ptr() as *const _, options, &mut session),
@@ -217,6 +256,18 @@ impl Session {
 
     /// Run with named inputs; returns the named float outputs in order.
     pub fn run(&self, inputs: &[(&CStr, Input<'_>)], outputs: &[&CStr]) -> Result<Vec<Output>> {
+        self.run_typed(inputs, outputs)?
+            .into_iter()
+            .map(TensorOutput::into_f32)
+            .collect()
+    }
+
+    /// Run with named inputs; returns typed (float32 or int64) outputs in order.
+    pub fn run_typed(
+        &self,
+        inputs: &[(&CStr, Input<'_>)],
+        outputs: &[&CStr],
+    ) -> Result<Vec<TensorOutput>> {
         let api = self.api;
         let names_in: Vec<*const std::ffi::c_char> =
             inputs.iter().map(|(n, _)| n.as_ptr()).collect();
@@ -226,7 +277,7 @@ impl Session {
         // SAFETY: input tensors borrow caller slices that outlive the run (ONNX
         // Runtime never writes inputs); every OrtValue is released below.
         unsafe {
-            let result = (|| -> Result<Vec<Output>> {
+            let result = (|| -> Result<Vec<TensorOutput>> {
                 for ((_, input), value) in inputs.iter().zip(values.iter_mut()) {
                     let (data, bytes, shape, kind) = match input {
                         Input::F32(d, s) => (
@@ -270,7 +321,10 @@ impl Session {
                     ),
                 )
                 .map_err(|e| stop.explain(e))?;
-                results.iter().map(|&value| read_f32(api, value)).collect()
+                results
+                    .iter()
+                    .map(|&value| read_tensor(api, value))
+                    .collect()
             })();
             for v in values.iter().chain(results.iter()) {
                 if !v.is_null() {
@@ -282,17 +336,68 @@ impl Session {
     }
 }
 
-/// Copy a float tensor's shape and data.
+/// Opportunistically enable a GPU execution provider (CUDA or DirectML) if the
+/// linked ONNX Runtime exposes one. Never fails session creation on CPU-only builds.
+unsafe fn try_append_gpu_provider(api: &ort::OrtApi, options: *mut ort::OrtSessionOptions) {
+    if std::env::var_os("ORTTAAI_ONNX_CPU_ONLY").is_some() {
+        return;
+    }
+    let mut providers: *mut *mut std::ffi::c_char = ptr::null_mut();
+    let mut len: i32 = 0;
+    let status = (api.GetAvailableProviders)(&mut providers, &mut len);
+    if !status.0.is_null() {
+        (api.ReleaseStatus)(status.0);
+        return;
+    }
+    if providers.is_null() || len <= 0 {
+        return;
+    }
+    let mut available: Vec<String> = Vec::with_capacity(len as usize);
+    for i in 0..(len as usize) {
+        let p = *providers.add(i);
+        if !p.is_null() {
+            available.push(CStr::from_ptr(p).to_string_lossy().into_owned());
+        }
+    }
+    let rel = (api.ReleaseAvailableProviders)(providers, len);
+    if !rel.0.is_null() {
+        (api.ReleaseStatus)(rel.0);
+    }
+
+    for (ep_name, opt_name) in [
+        ("CUDAExecutionProvider", c"CUDA"),
+        ("DmlExecutionProvider", c"DML"),
+    ] {
+        if available.iter().any(|p| p == ep_name) {
+            let st = (api.SessionOptionsAppendExecutionProvider)(
+                options,
+                opt_name.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+            );
+            if st.0.is_null() {
+                tracing::info!("Express ONNX using {ep_name}");
+                return;
+            }
+            (api.ReleaseStatus)(st.0);
+        }
+    }
+}
+
+/// Copy a float32 or int64 tensor's shape and data.
 ///
 /// # Safety
 /// `value` must be a live tensor OrtValue.
-unsafe fn read_f32(api: &ort::OrtApi, value: *mut ort::OrtValue) -> Result<Output> {
+unsafe fn read_tensor(api: &ort::OrtApi, value: *mut ort::OrtValue) -> Result<TensorOutput> {
     let mut info = ptr::null_mut();
     check(api, (api.GetTensorTypeAndShape)(value, &mut info))?;
     let mut count = 0usize;
     let mut rank = 0usize;
     let mut dims = Vec::new();
+    let mut elem_type = ort::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
     let shape = (|| -> Result<()> {
+        check(api, (api.GetTensorElementType)(info, &mut elem_type))?;
         check(api, (api.GetTensorShapeElementCount)(info, &mut count))?;
         check(api, (api.GetDimensionsCount)(info, &mut rank))?;
         dims = vec![0i64; rank];
@@ -300,17 +405,36 @@ unsafe fn read_f32(api: &ort::OrtApi, value: *mut ort::OrtValue) -> Result<Outpu
     })();
     (api.ReleaseTensorTypeAndShapeInfo)(info);
     shape?;
+    let shape_usize: Vec<usize> = dims.into_iter().map(|d| d.max(0) as usize).collect();
     let mut data: *mut std::ffi::c_void = ptr::null_mut();
     check(api, (api.GetTensorMutableData)(value, &mut data))?;
-    let data = if count == 0 {
-        Vec::new()
-    } else {
-        std::slice::from_raw_parts(data as *const f32, count).to_vec()
-    };
-    Ok(Output {
-        shape: dims.into_iter().map(|d| d.max(0) as usize).collect(),
-        data,
-    })
+    match elem_type {
+        ort::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
+            let vec = if count == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(data as *const f32, count).to_vec()
+            };
+            Ok(TensorOutput::F32(Output {
+                shape: shape_usize,
+                data: vec,
+            }))
+        }
+        ort::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => {
+            let vec = if count == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(data as *const i64, count).to_vec()
+            };
+            Ok(TensorOutput::I64(OutputI64 {
+                shape: shape_usize,
+                data: vec,
+            }))
+        }
+        other => Err(CoreError::Transcription(format!(
+            "Express model: unsupported output tensor type {other:?}"
+        ))),
+    }
 }
 
 impl Drop for Session {

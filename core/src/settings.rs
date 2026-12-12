@@ -156,6 +156,9 @@ pub struct Settings {
     /// insert (Mac "Tap Right Option to Dictate"). Off by default.
     #[serde(default)]
     pub right_ctrl_dictation_enabled: bool,
+    /// Windows Copilot key (`LWin + LShift + F23`) tap to dictate, for laptops
+    /// where the Copilot key replaced Right Ctrl (e.g. Surface Laptop Ultra).
+    pub copilot_key_dictation_enabled: bool,
     /// Push-to-talk hard cap in seconds (10–300).
     pub max_recording_secs: u32,
     pub dictation_language: String,
@@ -277,7 +280,7 @@ impl Default for Settings {
             express_word_boost: true,
             express_live_segments: false,
             express_int8_math: false,
-            express_model: "fluid-speech-mini-onnx".to_string(),
+            express_model: COHERE_NANO_ID.to_string(),
             warm_models: true,
             models_dir: None,
 
@@ -287,6 +290,7 @@ impl Default for Settings {
             hands_free_silence_secs: 4.0,
             hands_free_max_secs: 600,
             right_ctrl_dictation_enabled: false,
+            copilot_key_dictation_enabled: false,
             max_recording_secs: 90,
             dictation_language: "en".to_string(),
             audio_device: None,
@@ -368,17 +372,27 @@ impl Default for Settings {
     }
 }
 
-/// Express models that dictate more than English: Parakeet v3 and Fluid
-/// Speech Pro (the Mac's Express Pro).
+/// Express Core: Cohere Transcribe 2.0 Nano (14 languages + auto-detect, Apache 2.0).
+pub const COHERE_NANO_ID: &str = "cohere-transcribe-2.0-nano-onnx";
+
+/// Express models that dictate more than English: Express Core (Cohere
+/// Transcribe 2.0 Nano), Express Fluid (Fluid Speech Pro), and Parakeet v3.
 pub const MULTILINGUAL_EXPRESS_MODELS: &[&str] = &[
+    COHERE_NANO_ID,
     "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
     "fluid-speech-pro-onnx",
 ];
 
-/// Multilingual models that also run when the language is "auto": Parakeet v3,
-/// as it always has. Fluid Speech Pro, like the Mac's Express Pro, needs a
-/// chosen language, since "auto" may mean one it doesn't know.
-pub const AUTO_DETECT_EXPRESS_MODELS: &[&str] = &["sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"];
+/// Multilingual models that also run when the language is "auto": Express Core
+/// (Cohere Transcribe 2.0 Nano) and Parakeet v3. Express Fluid needs a chosen
+/// language, since "auto" may mean one it doesn't know.
+pub const AUTO_DETECT_EXPRESS_MODELS: &[&str] =
+    &[COHERE_NANO_ID, "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"];
+
+/// The 14 languages Cohere Transcribe 2.0 Nano dictates natively (plus "auto").
+pub const COHERE_NANO_LANGUAGES: &[&str] = &[
+    "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
+];
 
 /// The 25 languages Parakeet TDT v3 and Fluid Speech Pro transcribe.
 pub const PARAKEET_V3_LANGUAGES: &[&str] = &[
@@ -398,8 +412,8 @@ impl Settings {
     }
 
     /// Express runs only when it is chosen and can dictate the language: English,
-    /// or one of the multilingual model's languages (and "auto" for Parakeet
-    /// v3). Anything else dictates with the Whisper model (Mac
+    /// or one of the multilingual model's languages (and "auto" for Express Core
+    /// and Parakeet v3). Anything else dictates with the Whisper model (Mac
     /// `isExpressEngineActive`).
     pub fn express_active(&self) -> bool {
         if self.engine != SpeechEngine::Express {
@@ -407,10 +421,15 @@ impl Settings {
         }
         let lang = self.effective_language();
         let model = self.express_model.trim();
-        lang == "en"
-            || (MULTILINGUAL_EXPRESS_MODELS.contains(&model)
-                && (PARAKEET_V3_LANGUAGES.contains(&lang.as_str())
-                    || (lang == "auto" && AUTO_DETECT_EXPRESS_MODELS.contains(&model))))
+        if lang == "en" {
+            return true;
+        }
+        if model == COHERE_NANO_ID {
+            return lang == "auto" || COHERE_NANO_LANGUAGES.contains(&lang.as_str());
+        }
+        MULTILINGUAL_EXPRESS_MODELS.contains(&model)
+            && (PARAKEET_V3_LANGUAGES.contains(&lang.as_str())
+                || (lang == "auto" && AUTO_DETECT_EXPRESS_MODELS.contains(&model)))
     }
 
     /// Express on English dictation: when its English-only steps run, the
@@ -516,18 +535,38 @@ pub fn merge_json(base: &mut serde_json::Value, patch: &serde_json::Value) {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn express_runs_only_for_english() {
+    fn express_runs_only_for_supported_languages() {
+        // Default Express Core (Cohere Nano): 14 languages + auto-detect.
         let mut s = super::Settings {
             engine: super::SpeechEngine::Express,
             ..super::Settings::default()
         };
+        assert_eq!(s.express_model, super::COHERE_NANO_ID);
+        for lang in ["en", "fr", "de", "ar", "ja", "zh", "auto"] {
+            s.dictation_language = lang.into();
+            assert!(s.express_active(), "Express Core supports {lang}");
+        }
+        s.dictation_language = "sv".into();
+        assert!(
+            !s.express_active(),
+            "Swedish falls back to Whisper on Express Core"
+        );
+
+        // Express Lite (Fluid Speech Mini): English only.
+        s.express_model = "fluid-speech-mini-onnx".into();
+        s.dictation_language = "en".into();
         assert!(s.express_active());
         s.dictation_language = "fr".into();
-        assert!(!s.express_active(), "French dictates with Whisper");
+        assert!(
+            !s.express_active(),
+            "French dictates with Whisper on Express Lite"
+        );
         s.dictation_language = "auto".into();
         assert!(!s.express_active(), "auto may not be English");
-        s.express_model = super::MULTILINGUAL_EXPRESS_MODELS[0].into();
-        assert!(s.express_active(), "the multilingual model handles auto");
+
+        // Parakeet v3: 25 European languages + auto, not Japanese.
+        s.express_model = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8".into();
+        assert!(s.express_active(), "Parakeet v3 handles auto");
         s.dictation_language = "de".into();
         assert!(s.express_active());
         s.dictation_language = "ja".into();

@@ -15,7 +15,8 @@ use crate::err;
 use orttaai_core::chat::{self, ChatGroup, ChatRequest, PreparedTurn, TurnResult};
 use orttaai_core::edit;
 use orttaai_core::llm::{
-    self, catalog, client_for, client_from_settings, LlmClient, LlmHealth, PullProgress,
+    self, catalog, client_for, client_from_settings, embedded, polish_pro_v3_client, LlmClient,
+    LlmHealth, PullProgress,
 };
 use orttaai_core::polish::{PolishOptions, PolishOutcome, Polisher};
 use orttaai_core::settings::{LlmProvider, PolishEngine, Settings};
@@ -208,6 +209,16 @@ struct PullEvent {
 /// Download `model` on the provider in the background, emitting
 /// `ai-pull-progress` (throttled) until it finishes.
 fn spawn_pull(app: AppHandle, model: String, purpose: String) -> Result<(), String> {
+    let client = client_from_settings(&settings());
+    spawn_pull_with(app, client, model, purpose)
+}
+
+fn spawn_pull_with(
+    app: AppHandle,
+    client: Arc<dyn LlmClient>,
+    model: String,
+    purpose: String,
+) -> Result<(), String> {
     let model = model.trim().to_string();
     if model.is_empty() {
         return Err("Pick a model to download.".into());
@@ -216,7 +227,6 @@ fn spawn_pull(app: AppHandle, model: String, purpose: String) -> Result<(), Stri
         return Err(format!("{model} is already downloading."));
     }
     std::thread::spawn(move || {
-        let client = client_from_settings(&settings());
         let mut last = Instant::now() - Duration::from_secs(1);
         let emit = |p: &PullProgress, done: bool, error: Option<String>| {
             let _ = app.emit(
@@ -250,11 +260,15 @@ fn spawn_pull(app: AppHandle, model: String, purpose: String) -> Result<(), Stri
             completed: None,
             total: None,
         };
+        let ok = result.is_ok();
         emit(
             &final_progress,
             true,
             result.err().map(|e| llm::error_text(&e)),
         );
+        if ok && purpose == "polish-pro-v3" {
+            crate::engine::reload_pipeline(&app);
+        }
         let _ = app.emit("ai-models-changed", ());
     });
     Ok(())
@@ -277,17 +291,20 @@ pub async fn ai_warm_models() -> Result<Vec<WarmResult>, String> {
     blocking(|| {
         let s = settings();
         let client = client_from_settings(&s);
-        let mut models: Vec<String> = Vec::new();
+        let mut targets: Vec<(Arc<dyn LlmClient>, String)> = Vec::new();
         if s.polish_enabled {
             match s.polish_engine {
-                PolishEngine::LocalLlm => models.push(PolishOptions::from_settings(&s).model),
+                PolishEngine::LocalLlm => {
+                    targets.push((client.clone(), PolishOptions::from_settings(&s).model))
+                }
                 PolishEngine::PolishProV3 => {
-                    let names: Vec<String> = client
+                    let v3_client = polish_pro_v3_client(&s);
+                    let names: Vec<String> = v3_client
                         .list_models()
                         .map(|m| m.into_iter().map(|m| m.name).collect())
                         .unwrap_or_default();
                     if let Some(m) = catalog::installed_polish_pro_v3(&names) {
-                        models.push(m);
+                        targets.push((v3_client, m));
                     }
                 }
                 PolishEngine::S1Mini => {
@@ -296,24 +313,23 @@ pub async fn ai_warm_models() -> Result<Vec<WarmResult>, String> {
                         .map(|m| m.into_iter().map(|m| m.name).collect())
                         .unwrap_or_default();
                     if let Some(m) = catalog::installed_s1_mini(&names) {
-                        models.push(m);
+                        targets.push((client.clone(), m));
                     }
                 }
             }
         }
         if s.insights_enabled {
-            models.push(writing::default_tone_model(&s));
+            targets.push((client.clone(), writing::default_tone_model(&s)));
         }
         let mut seen = HashSet::new();
-        models.retain(|m| seen.insert(m.to_lowercase()));
-        if models.is_empty() {
+        targets.retain(|(_, m)| seen.insert(m.to_lowercase()));
+        if targets.is_empty() {
             return Err("Enable local polish or local insights to warm a model.".into());
         }
-        models
+        targets
             .into_iter()
-            .map(|m| {
-                client
-                    .warm(&m, 40_000)
+            .map(|(c, m)| {
+                c.warm(&m, 40_000)
                     .map(|ms| WarmResult { model: m, ms })
                     .map_err(|e| llm::error_text(&e))
             })
@@ -383,41 +399,62 @@ pub fn s1_mini_install(app: AppHandle) -> Result<(), String> {
 #[tauri::command(rename_all = "snake_case")]
 pub async fn polish_pro_v3_status() -> Result<S1MiniStatus, String> {
     blocking(|| {
+        let download = embedded::POLISH_V3_MODEL_NAME.to_string();
+        let downloading = state().pulls.lock().unwrap().contains(&download);
+        if embedded::is_installed() {
+            return Ok(S1MiniStatus {
+                provider_name: "Built-in".into(),
+                reachable: true,
+                installed: true,
+                downloading,
+                model: Some(download.clone()),
+                download,
+                size: catalog::POLISH_PRO_V3_BYTES,
+                credit: catalog::POLISH_PRO_V3_CREDIT.into(),
+                message: "Ready (built-in, no Ollama or LM Studio needed).".into(),
+            });
+        }
+        // Fallback: if the user already pulled v3 in Ollama/LM Studio, honor it.
         let s = settings();
         let client = client_from_settings(&s);
         let health = client.health();
-        let model = catalog::installed_polish_pro_v3(&health.models);
-        let download = catalog::polish_pro_v3_download(s.llm_provider);
-        let name = llm::provider_display_name(s.llm_provider);
-        let message = if !health.reachable {
-            format!("Start {name} to install and run OrttaKey Polish Pro v3.")
-        } else if let Some(m) = &model {
-            format!("Installed on {name} as {m}.")
-        } else {
-            format!("{name} downloads OrttaKey Polish Pro v3 from Hugging Face and serves it on this computer.")
-        };
+        if let Some(m) = catalog::installed_polish_pro_v3(&health.models) {
+            let name = llm::provider_display_name(s.llm_provider);
+            return Ok(S1MiniStatus {
+                provider_name: name.into(),
+                reachable: true,
+                installed: true,
+                downloading,
+                model: Some(m.clone()),
+                download,
+                size: catalog::POLISH_PRO_V3_BYTES,
+                credit: catalog::POLISH_PRO_V3_CREDIT.into(),
+                message: format!("Installed on {name} as {m}."),
+            });
+        }
         Ok(S1MiniStatus {
-            provider_name: name.into(),
-            reachable: health.reachable,
-            installed: model.is_some(),
-            downloading: state().pulls.lock().unwrap().contains(&download),
-            model,
+            provider_name: "Built-in".into(),
+            reachable: true,
+            installed: false,
+            downloading,
+            model: None,
             download,
-            size: catalog::POLISH_PRO_V3_BYTES,
+            size: embedded::total_download_bytes(),
             credit: catalog::POLISH_PRO_V3_CREDIT.into(),
-            message,
+            message: "Downloads directly from Hugging Face and runs built-in inside Orttaai — no Ollama or LM Studio required.".into(),
         })
     })
     .await
 }
 
-/// One-click OrttaKey Polish Pro v3 install (Ollama `hf.co/…:orttakey-polish-pro-v3-q4_k_m` pull / LM Studio download).
+/// One-click standalone OrttaKey Polish Pro v3 install (direct Hugging Face
+/// GGUF + built-in llama.cpp runtime — zero Ollama or LM Studio required).
 #[tauri::command(rename_all = "snake_case")]
 pub fn polish_pro_v3_install(app: AppHandle) -> Result<(), String> {
-    let s = settings();
-    spawn_pull(
+    spawn_pull_with(
         app,
-        catalog::polish_pro_v3_download(s.llm_provider),
+        Arc::new(embedded::EmbeddedLlamaClient::new()),
+        embedded::POLISH_V3_MODEL_NAME.into(),
         "polish-pro-v3".into(),
     )
 }
@@ -441,8 +478,13 @@ pub async fn ai_polish_test(text: String) -> Result<PolishOutcome, String> {
                     .collect()
             })
             .unwrap_or_default();
+        let client = if s.polish_engine == PolishEngine::PolishProV3 {
+            polish_pro_v3_client(&s)
+        } else {
+            client_from_settings(&s)
+        };
         let polisher = Polisher::new(
-            client_from_settings(&s),
+            client,
             PolishOptions::from_settings(&s).with_protected_words(protected),
         );
         Ok(polisher.polish(&text, None))
@@ -458,12 +500,14 @@ pub async fn ai_rewrite_selection(
 ) -> Result<String, String> {
     blocking(move || {
         let s = settings();
-        let client = client_from_settings(&s);
+        let mut client = client_from_settings(&s);
         let mut opts = edit::EditOptions::from_settings(&s);
         if s.polish_engine == PolishEngine::PolishProV3 {
-            if let Ok(models) = client.list_models() {
+            let v3_client = polish_pro_v3_client(&s);
+            if let Ok(models) = v3_client.list_models() {
                 let names: Vec<String> = models.into_iter().map(|m| m.name).collect();
                 if let Some(v3) = catalog::installed_polish_pro_v3(&names) {
+                    client = v3_client;
                     opts.model = v3;
                     opts.word_hints = store()
                         .and_then(|st| st.list_dictionary().map_err(err))

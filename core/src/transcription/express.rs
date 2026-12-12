@@ -21,18 +21,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-use super::fluid;
+use super::{cohere, fluid};
 use crate::sound::{contrast, judge, slow_listen, LearnedSound, SoundAnchorBook, SoundWord};
 use crate::wordboost::ctc::FRAME_SECONDS;
 
 const RELEASE_BASE: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models";
 
-/// Fluid Speech Mini, the English Express model (the Mac's).
+/// Express Core: Cohere Transcribe 2.0 Nano (14 languages + auto-detect, Apache 2.0).
+pub const COHERE_NANO_ID: &str = crate::settings::COHERE_NANO_ID;
+/// Express Lite: Fluid Speech Mini (English).
 pub const FLUID_MINI_ID: &str = "fluid-speech-mini-onnx";
-/// Fluid Speech Pro, Express Pro: 25 languages (the Mac's Express Pro).
+/// Express Fluid: Fluid Speech Pro (25 European languages).
 pub const FLUID_PRO_ID: &str = "fluid-speech-pro-onnx";
 /// The English model before Fluid Speech Mini.
 pub const PARAKEET_V2_ID: &str = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8";
+const COHERE_NANO_BASE: &str =
+    "https://huggingface.co/theoyinbooke/cohere-transcribe-2.0-nano-onnx/resolve/299501650f7a525ab34b755efa5c871302d4de32";
 const FLUID_MINI_BASE: &str = "https://huggingface.co/FluidVoice-Labs/fluid-speech-mini-onnx/resolve/fc592620325027419883cf272e70588d8a788c0a";
 const FLUID_PRO_BASE: &str = "https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-onnx/resolve/fa588e9f87f1b9ad0ca2e2d8f7eaf84dc3803581";
 
@@ -43,6 +47,39 @@ pub struct ModelFile {
     pub bytes: u64,
     pub sha256: &'static str,
 }
+
+const COHERE_NANO_FILES: &[ModelFile] = &[
+    ModelFile {
+        name: "encoder.int8.onnx",
+        bytes: 416_736_244,
+        sha256: "03de1cf4bcacb900b2712ff692e6b3f0dacf047bc9378839bc55671f56e95127",
+    },
+    ModelFile {
+        name: "decoder.int8.onnx",
+        bytes: 109_711_760,
+        sha256: "de4bd213241ca13e395815a0411418e916b5c96b3c128501e8155c23e408dc02",
+    },
+    ModelFile {
+        name: "vocab.json",
+        bytes: 305_745,
+        sha256: "6789f3c260661ac352b06d88c68430256bb85d9f0a9e09ae94f016dd9d36b455",
+    },
+    ModelFile {
+        name: "alignment_vocab.json",
+        bytes: 243_609,
+        sha256: "f33d281a69119817170508f48822366f068a9785ac533211ee293c30c9af76a7",
+    },
+    ModelFile {
+        name: "mel_filters_128x257_f32.bin",
+        bytes: 131_584,
+        sha256: "bce5ec5f194a5913f6508cee5a85512e7bad2352db8fc28f5c6ff75af8b09137",
+    },
+    ModelFile {
+        name: "cohere_manifest.json",
+        bytes: 443,
+        sha256: "19ac8d74b6d1c666044001b38888adba7d0885597c9b0d5735a3ac6cbd8f835f",
+    },
+];
 
 const FLUID_MINI_FILES: &[ModelFile] = &[
     ModelFile {
@@ -178,9 +215,22 @@ pub struct ExpressModelInfo {
 pub fn catalog() -> Vec<ExpressModelSpec> {
     vec![
         ExpressModelSpec {
+            id: COHERE_NANO_ID,
+            name: "Express Core (Cohere Transcribe 2.0 Nano)",
+            description: "Default Express model. Fast, Apache 2.0, built-in filler removal & alignment head. 14 languages + auto-detect.",
+            approx_size_mb: 527,
+            multilingual: true,
+            archive_bytes: 527_129_385,
+            previous: false,
+            source: ModelSource::Files {
+                base: COHERE_NANO_BASE,
+                files: COHERE_NANO_FILES,
+            },
+        },
+        ExpressModelSpec {
             id: FLUID_MINI_ID,
-            name: "Express · English (Fluid Speech Mini)",
-            description: "The Mac's Express model. English only, best with names and with other voices in the room.",
+            name: "Express Lite (Fluid Speech Mini)",
+            description: "Lightweight English-only Express model. Fast on CPU and strong with names.",
             // With Word Boost's model (WORD_BOOST_MB), which comes with it.
             approx_size_mb: 418,
             multilingual: false,
@@ -193,8 +243,8 @@ pub fn catalog() -> Vec<ExpressModelSpec> {
         },
         ExpressModelSpec {
             id: FLUID_PRO_ID,
-            name: "Express Pro (Fluid Speech Pro)",
-            description: "The Mac's Express Pro model. A few fewer mistakes than Parakeet v3 in every language. Choose your language: Auto-detect uses Whisper.",
+            name: "Express Fluid (Fluid Speech Pro)",
+            description: "25 European languages from Fluid Speech. Choose your language: Auto-detect uses Whisper.",
             // With Word Boost's model (WORD_BOOST_MB), which comes with it.
             approx_size_mb: 933,
             multilingual: true,
@@ -247,6 +297,7 @@ mod catalog_tests {
 /// ids, so History and Insights name them the same on every device.
 pub fn recorded_model_id(id: &str) -> &str {
     match id {
+        COHERE_NANO_ID => "cohere-transcribe-2.0-nano",
         FLUID_MINI_ID => "fluid-speech-mini",
         FLUID_PRO_ID => "fluid-speech-pro",
         _ => id,
@@ -325,7 +376,7 @@ fn transducer_files(dir: &Path) -> Option<[PathBuf; 4]> {
 
 /// Whether `dir` holds a whole model of any kind.
 fn has_model(dir: &Path) -> bool {
-    fluid::is_model_dir(dir) || transducer_files(dir).is_some()
+    cohere::is_model_dir(dir) || fluid::is_model_dir(dir) || transducer_files(dir).is_some()
 }
 
 pub fn is_installed(id: &str) -> bool {
@@ -698,9 +749,11 @@ fn fetch_files(
     Ok(())
 }
 
-/// The model behind Express: Fluid Speech Mini, or a transducer (Fluid Speech
-/// Pro or Parakeet) through sherpa-onnx.
+/// The model behind Express: Express Core (Cohere Transcribe 2.0 Nano),
+/// Express Lite (Fluid Speech Mini), or a transducer (Express Fluid / Parakeet)
+/// through sherpa-onnx.
 enum Recognizer {
+    Cohere(Box<cohere::CohereModel>),
     Fluid(Box<fluid::FluidModel>),
     Sherpa(OfflineRecognizer),
 }
@@ -714,8 +767,17 @@ struct Recognized {
 }
 
 impl Recognizer {
-    fn recognize(&self, samples: &[f32]) -> Result<Option<Recognized>> {
+    fn recognize(&self, samples: &[f32], language: Option<&str>) -> Result<Option<Recognized>> {
         match self {
+            Self::Cohere(model) => {
+                let out = model.transcribe(samples, language)?;
+                Ok(Some(Recognized {
+                    text: out.text,
+                    tokens: out.tokens,
+                    starts: Some(out.starts),
+                    durations: out.durations,
+                }))
+            }
             Self::Fluid(model) => {
                 let out = model.transcribe(samples)?;
                 Ok(Some(Recognized {
@@ -748,6 +810,10 @@ impl Recognizer {
 /// Express, implementing [`Transcriber`].
 pub struct ExpressTranscriber {
     recognizer: Mutex<Option<Recognizer>>,
+    /// Whether the loaded recognizer is a sherpa-onnx transducer, recorded
+    /// when it's loaded so [`Transcriber::supports_cancel`] never waits on
+    /// the recognizer lock, which a decode holds for its whole run.
+    sherpa: bool,
     model: Option<String>,
     threads: i32,
     /// Fluid Speech Mini with integer maths (see [`super::int8_math`]).
@@ -770,6 +836,7 @@ impl ExpressTranscriber {
     pub fn new() -> Self {
         Self {
             recognizer: Mutex::new(None),
+            sherpa: false,
             model: None,
             threads: default_threads(),
             int8_math: false,
@@ -801,10 +868,21 @@ impl ExpressTranscriber {
         Ok(t)
     }
 
+    /// Swap in a loaded recognizer, recording its kind with it.
+    fn set_recognizer(&mut self, recognizer: Recognizer) {
+        self.sherpa = matches!(recognizer, Recognizer::Sherpa(_));
+        *self.recognizer.lock().unwrap() = Some(recognizer);
+    }
+
     fn load_dir(&mut self, dir: &Path) -> Result<()> {
+        if cohere::is_model_dir(dir) {
+            let model = cohere::CohereModel::load(dir, self.threads)?;
+            self.set_recognizer(Recognizer::Cohere(Box::new(model)));
+            return Ok(());
+        }
         if dir.join("joint.onnx").is_file() {
             let model = fluid::FluidModel::load_with(dir, self.threads, self.int8_math)?;
-            *self.recognizer.lock().unwrap() = Some(Recognizer::Fluid(Box::new(model)));
+            self.set_recognizer(Recognizer::Fluid(Box::new(model)));
             return Ok(());
         }
         let Some([encoder, decoder, joiner, tokens]) = transducer_files(dir) else {
@@ -826,7 +904,7 @@ impl ExpressTranscriber {
         config.decoding_method = Some("greedy_search".into());
         let recognizer = OfflineRecognizer::create(&config)
             .ok_or_else(|| CoreError::Transcription("could not load the Express model".into()))?;
-        *self.recognizer.lock().unwrap() = Some(Recognizer::Sherpa(recognizer));
+        self.set_recognizer(Recognizer::Sherpa(recognizer));
         Ok(())
     }
 }
@@ -853,10 +931,21 @@ impl Transcriber for ExpressTranscriber {
         crate::live::LiveMode::Segments
     }
 
-    fn transcribe(&self, samples: &[f32], _opts: &DecodeOptions) -> Result<String> {
+    fn supports_cancel(&self) -> bool {
+        // sherpa-onnx cannot abort a decode mid-flight and holds the recognizer
+        // mutex until it finishes; Fluid (and Cohere) run through our ONNX
+        // runner with `StopOnCancel` (`RunOptionsSetTerminate`). The kind is
+        // read from the flag set at load: the coordinator asks every 250 ms on
+        // the thread that handles the keys, and locking the recognizer would
+        // block it for as long as a decode runs.
+        !self.sherpa
+    }
+
+    fn transcribe(&self, samples: &[f32], opts: &DecodeOptions) -> Result<String> {
         if samples.is_empty() {
             return Ok(String::new());
         }
+        let language = opts.language.as_deref();
         let padded = conditioned(samples);
         let anchors = self.sound_anchors.lock().unwrap().clone();
         let boost = self
@@ -882,14 +971,14 @@ impl Transcriber for ExpressTranscriber {
                     let token = crate::cancel::current();
                     scope.spawn(move || crate::cancel::scope(token, || w.log_probs(audio)))
                 });
-                let result = self.recognize(&padded);
+                let result = self.recognize(&padded, language);
                 let log_probs = scorer.and_then(|h| h.join().ok().and_then(scored));
                 (result, log_probs)
             })
         } else {
             // No spare cores: scoring at the same time would slow the decode
             // more than scoring after it costs.
-            let result = self.recognize(&padded);
+            let result = self.recognize(&padded, language);
             let log_probs = match (&result, boost.as_ref()) {
                 (Ok(Some(_)), Some(w)) => scored(w.log_probs(&padded)),
                 _ => None,
@@ -906,11 +995,18 @@ impl Transcriber for ExpressTranscriber {
         Ok(self.finish(&padded, result, &anchors, boost.as_deref(), log_probs))
     }
 
-    fn decode_raw(&self, samples: &[f32]) -> Result<crate::transcription::RawDecode> {
+    fn decode_raw(
+        &self,
+        samples: &[f32],
+        opts: &DecodeOptions,
+    ) -> Result<crate::transcription::RawDecode> {
         if samples.is_empty() {
             return Ok(Default::default());
         }
-        let Some(r) = self.recognize(&conditioned(samples))? else {
+        // The dictation's language, as the whole-recording decode gets it, so
+        // live segments aren't each auto-detected.
+        let language = opts.language.as_deref();
+        let Some(r) = self.recognize(&conditioned(samples), language)? else {
             return Ok(Default::default());
         };
         let Some(starts) = r.starts else {
@@ -1027,7 +1123,7 @@ impl Transcriber for ExpressTranscriber {
             return Ok(None);
         }
         let padded = conditioned(samples);
-        let Some(result) = self.recognize(&padded)? else {
+        let Some(result) = self.recognize(&padded, Some("en"))? else {
             return Ok(None);
         };
         let Some(starts) = result.starts.as_ref() else {
@@ -1111,12 +1207,12 @@ const SOUND_LOG_KEPT: usize = 4;
 const SLOW_LISTEN_MIN_SAMPLES: usize = TARGET_SAMPLE_RATE as usize;
 
 impl ExpressTranscriber {
-    fn recognize(&self, samples: &[f32]) -> Result<Option<Recognized>> {
+    fn recognize(&self, samples: &[f32], language: Option<&str>) -> Result<Option<Recognized>> {
         let guard = self.recognizer.lock().unwrap();
         guard
             .as_ref()
             .ok_or(CoreError::ModelNotLoaded)
-            .and_then(|recognizer| recognizer.recognize(samples))
+            .and_then(|recognizer| recognizer.recognize(samples, language))
     }
 
     /// Word Boost's model, loaded on first need when it's on disk.
@@ -1318,7 +1414,7 @@ impl ExpressTranscriber {
             if slowed.len() < SLOW_LISTEN_MIN_SAMPLES {
                 slowed.resize(SLOW_LISTEN_MIN_SAMPLES, 0.0);
             }
-            let Ok(Some(result)) = self.recognize(&slowed) else {
+            let Ok(Some(result)) = self.recognize(&slowed, Some("en")) else {
                 return false;
             };
             if judge::slow_listen_heard(&contrast::key(&result.text), heard, term, spellings) {
@@ -1397,15 +1493,32 @@ mod tests {
     #[test]
     fn catalog_ids_are_unique_and_lookup_works() {
         let c = catalog();
-        assert_eq!(c.len(), 4);
+        assert_eq!(c.len(), 5);
         let ids: std::collections::HashSet<_> = c.iter().map(|s| s.id).collect();
-        assert_eq!(ids.len(), 4);
+        assert_eq!(ids.len(), 5);
+        assert!(spec(COHERE_NANO_ID).is_some_and(|s| s.multilingual && !s.previous));
         assert!(spec(FLUID_PRO_ID).is_some_and(|s| s.multilingual && !s.previous));
         assert!(spec(FLUID_MINI_ID).is_some());
         assert!(spec(PARAKEET_V2_ID).is_some_and(|s| s.previous));
         assert!(spec("nope").is_none());
-        // The English default is the first English model listed.
+        // The default Express model is the first model listed (Express Core).
         assert_eq!(c[0].id, crate::settings::Settings::default().express_model);
+    }
+
+    #[test]
+    fn cohere_files_add_up_to_the_listed_download() {
+        let s = spec(COHERE_NANO_ID).unwrap();
+        let ModelSource::Files { files, .. } = s.source else {
+            panic!("Express Core downloads file by file");
+        };
+        let total: u64 = files.iter().map(|f| f.bytes).sum();
+        assert_eq!(total, s.archive_bytes);
+        let mut names: Vec<_> = files.iter().map(|f| f.name).collect();
+        names.sort_unstable();
+        let mut wanted = cohere::FILES.to_vec();
+        wanted.sort_unstable();
+        assert_eq!(names, wanted);
+        assert!(files.iter().all(|f| f.sha256.len() == 64));
     }
 
     #[test]
@@ -1471,6 +1584,10 @@ mod tests {
 
     #[test]
     fn fluid_speech_models_are_recorded_under_the_macs_ids() {
+        assert_eq!(
+            recorded_model_id(COHERE_NANO_ID),
+            "cohere-transcribe-2.0-nano"
+        );
         assert_eq!(recorded_model_id(FLUID_MINI_ID), "fluid-speech-mini");
         assert_eq!(recorded_model_id(FLUID_PRO_ID), "fluid-speech-pro");
         assert_eq!(recorded_model_id(PARAKEET_V2_ID), PARAKEET_V2_ID);
@@ -1492,6 +1609,26 @@ mod tests {
             t.transcribe(&[0.0; 10], &DecodeOptions::default()),
             Err(CoreError::ModelNotLoaded)
         ));
+        assert!(matches!(
+            t.decode_raw(&[0.0; 10], &DecodeOptions::default()),
+            Err(CoreError::ModelNotLoaded)
+        ));
+    }
+
+    #[test]
+    fn supports_cancel_does_not_wait_for_a_running_decode() {
+        let t = std::sync::Arc::new(ExpressTranscriber::new());
+        // A decode holds the recognizer lock for its whole run; the
+        // coordinator's thread that asks must not wait behind it.
+        let decoding = t.recognizer.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = std::sync::Arc::clone(&t);
+        std::thread::spawn(move || {
+            let _ = tx.send(probe.supports_cancel());
+        });
+        let answer = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(decoding);
+        assert_eq!(answer, Ok(true));
     }
 
     /// Real decode, run with:

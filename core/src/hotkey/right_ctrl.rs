@@ -1,8 +1,13 @@
 //! "Tap Right Ctrl to dictate" (the Mac's "Tap Right Option to Dictate") and
-//! "Tap Right Shift to edit" (the Mac's "Tap Right Command to Edit"): a
-//! listen-only watch on the keyboard that reports each clean tap of either key
-//! (see [`TapDetector`](super::tap::TapDetector)). Keys are never swallowed, so
-//! Ctrl and Shift keep working everywhere.
+//! "Tap Right Shift to edit" (the Mac's "Tap Right Command to Edit"): a watch
+//! on the keyboard that reports each clean tap of either key (see
+//! [`TapDetector`](super::tap::TapDetector)). Ctrl and Shift are never
+//! swallowed, so they keep working everywhere. On Windows the Copilot key
+//! (which replaces Right Ctrl on newer laptops) can stand in for Right Ctrl:
+//! it sends `LWin + LShift + F23`, and only that `F23`, while Left Win and
+//! Left Shift are held with no other modifier, is swallowed, so Windows
+//! doesn't open Copilot (see
+//! [`CopilotTapDetector`](super::tap::CopilotTapDetector)).
 //!
 //! - Windows: low-level keyboard and mouse hooks (no permission needed).
 //! - Linux on X11: XInput2 raw key and button events on the root window.
@@ -19,6 +24,9 @@ pub type TapCallback = Box<dyn Fn() + Send + Sync + 'static>;
 pub struct Taps {
     pub right_ctrl: Option<TapCallback>,
     pub right_shift: Option<TapCallback>,
+    /// Windows Copilot key (`LWin + LShift + F23`), which replaces Right Ctrl
+    /// on newer laptops such as the Surface Laptop Ultra.
+    pub copilot: Option<TapCallback>,
 }
 
 /// Why the key can't be watched on this system, if it can't.
@@ -42,6 +50,7 @@ pub fn unavailable_reason() -> Option<&'static str> {
 pub enum RightKey {
     Ctrl,
     Shift,
+    Copilot,
 }
 
 impl RightKey {
@@ -49,6 +58,7 @@ impl RightKey {
         match self {
             RightKey::Ctrl => "Right Ctrl",
             RightKey::Shift => "Right Shift",
+            RightKey::Copilot => "Copilot key",
         }
     }
 }
@@ -69,7 +79,7 @@ impl RightKeyListener {
         if let Some(reason) = unavailable_reason() {
             return Err(CoreError::Hotkey(reason.into()));
         }
-        if taps.right_ctrl.is_none() && taps.right_shift.is_none() {
+        if taps.right_ctrl.is_none() && taps.right_shift.is_none() && taps.copilot.is_none() {
             return Err(CoreError::Hotkey("no key to watch".into()));
         }
         let (inner, missing) = imp::start(taps)?;
@@ -86,14 +96,14 @@ impl RightKeyListener {
 mod imp {
     use super::{RightKey, Taps};
     use crate::error::{CoreError, Result};
-    use crate::hotkey::tap::TapDetector;
+    use crate::hotkey::tap::{CopilotTapDetector, TapDetector};
     use std::sync::{mpsc, Arc, Mutex};
     use std::thread::JoinHandle;
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU,
+        GetAsyncKeyState, VK_F23, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU,
         VK_RSHIFT, VK_RWIN,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -121,8 +131,14 @@ mod imp {
         on_tap: Arc<dyn Fn() + Send + Sync>,
     }
 
+    struct WatchedCopilot {
+        detector: CopilotTapDetector,
+        on_tap: Arc<dyn Fn() + Send + Sync>,
+    }
+
     struct Hook {
         keys: Vec<Watched>,
+        copilot: Option<WatchedCopilot>,
     }
 
     /// Hook procedures are plain functions, so their state lives here. One
@@ -155,7 +171,11 @@ mod imp {
                 })
             })
             .collect();
-            *slot = Some(Hook { keys });
+            let copilot = taps.copilot.map(|cb| WatchedCopilot {
+                detector: CopilotTapDetector::default(),
+                on_tap: Arc::from(cb),
+            });
+            *slot = Some(Hook { keys, copilot });
         }
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
@@ -235,30 +255,61 @@ mod imp {
         }
     }
 
-    /// Run `f` on the hook state; it returns the callbacks to fire, which run
-    /// after the lock is released.
-    fn with_hook(f: impl FnOnce(&mut Hook) -> Vec<Arc<dyn Fn() + Send + Sync>>) {
-        let fire = {
-            let Ok(mut slot) = HOOK.lock() else { return };
+    /// Run `f` on the hook state; it returns `(swallow, callbacks)`.
+    fn with_hook(f: impl FnOnce(&mut Hook) -> (bool, Vec<Arc<dyn Fn() + Send + Sync>>)) -> bool {
+        let (swallow, fire) = {
+            let Ok(mut slot) = HOOK.lock() else {
+                return false;
+            };
             match slot.as_mut() {
                 Some(hook) => f(hook),
-                None => Vec::new(),
+                None => (false, Vec::new()),
             }
         };
         for on_tap in fire {
             on_tap();
         }
+        swallow
     }
 
     unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        let mut swallow = false;
         if code == HC_ACTION as i32 {
             let key = &*(lparam as *const KBDLLHOOKSTRUCT);
             // Keys other apps (or Orttaai's own typing) inject aren't the user's.
             if key.flags & LLKHF_INJECTED == 0 {
                 let up = matches!(wparam as u32, WM_KEYUP | WM_SYSKEYUP);
                 let (vk, time) = (key.vkCode, key.time);
-                with_hook(|hook| {
+                swallow = with_hook(|hook| {
+                    let mut swallow = false;
                     let mut fire = Vec::new();
+                    if let Some(copilot) = &mut hook.copilot {
+                        if vk == u32::from(VK_F23) {
+                            let ev = if up {
+                                copilot.detector.f23_up(time)
+                            } else {
+                                let win = GetAsyncKeyState(i32::from(VK_LWIN)) < 0;
+                                let shift = GetAsyncKeyState(i32::from(VK_LSHIFT)) < 0;
+                                let extra = [
+                                    VK_LCONTROL,
+                                    VK_RCONTROL,
+                                    VK_LMENU,
+                                    VK_RMENU,
+                                    VK_RSHIFT,
+                                    VK_RWIN,
+                                ]
+                                .iter()
+                                .any(|&k| GetAsyncKeyState(i32::from(k)) < 0);
+                                copilot.detector.f23_down(win && shift && !extra, time)
+                            };
+                            swallow = ev.swallow;
+                            if ev.tapped {
+                                fire.push(Arc::clone(&copilot.on_tap));
+                            }
+                        } else if !up && vk != u32::from(VK_LWIN) && vk != u32::from(VK_LSHIFT) {
+                            copilot.detector.other_input();
+                        }
+                    }
                     for key in &mut hook.keys {
                         if vk == u32::from(key.vk) {
                             if up {
@@ -276,9 +327,12 @@ mod imp {
                             key.detector.other_input();
                         }
                     }
-                    fire
+                    (swallow, fire)
                 });
             }
+        }
+        if swallow {
+            return 1;
         }
         CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
     }
@@ -296,10 +350,13 @@ mod imp {
             )
         {
             with_hook(|hook| {
+                if let Some(copilot) = &mut hook.copilot {
+                    copilot.detector.other_input();
+                }
                 for key in &mut hook.keys {
                     key.detector.other_input();
                 }
-                Vec::new()
+                (false, Vec::new())
             });
         }
         CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
@@ -435,6 +492,9 @@ mod imp {
         };
         let mut keys = Vec::new();
         let mut missing = Vec::new();
+        if taps.copilot.is_some() {
+            missing.push(RightKey::Copilot);
+        }
         for (keysym, key, cb) in [
             (CONTROL_R, RightKey::Ctrl, taps.right_ctrl),
             (SHIFT_R, RightKey::Shift, taps.right_shift),
@@ -610,7 +670,7 @@ for step in sys.argv[1:]:
             right_ctrl: Some(Box::new(move || {
                 let _ = tx.send(());
             })),
-            right_shift: None,
+            ..Default::default()
         })
         .unwrap();
         std::thread::sleep(Duration::from_millis(300));
@@ -646,10 +706,10 @@ for step in sys.argv[1:]:
     fn x11_reports_right_shift_taps_separately() {
         let (tx, rx) = mpsc::channel();
         let _listener = RightKeyListener::start(Taps {
-            right_ctrl: None,
             right_shift: Some(Box::new(move || {
                 let _ = tx.send(());
             })),
+            ..Default::default()
         })
         .unwrap();
         std::thread::sleep(Duration::from_millis(300));

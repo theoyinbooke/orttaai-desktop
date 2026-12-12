@@ -1,9 +1,9 @@
-// Memory (Mac MemoryView): Dictionary · Snippets · Suggestions. Owned by the
-// text-pipeline area.
+// Memory (Mac MemoryView): Dictionary (with collapsible Suggestions + Dictionary) · Snippets.
+// Owned by the text-pipeline area.
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { Button, ConfirmDialog, CopyButton, Icon, IconButton, PageHeader, Spinner, Switch, useToast } from "../ui";
-import { Glyph, Row, Section, TabBar, ToggleRow } from "../components/SettingsRows";
+import { Glyph, InfoButton, Row, Section, TabBar, ToggleRow } from "../components/SettingsRows";
 import { useSettings } from "../lib/settings";
 import { useExpressInUse } from "../lib/engine";
 import {
@@ -20,15 +20,15 @@ import {
 } from "../lib/memory";
 import "../styles/memory.css";
 
-type Sub = "dictionary" | "snippets" | "suggestions";
+type Sub = "dictionary" | "snippets";
+type EmptyKind = Sub | "suggestions";
 
 const TABS: { value: Sub; label: string; icon: ReactNode }[] = [
   { value: "dictionary", label: "Dictionary", icon: <Icon name="book" size={13} /> },
   { value: "snippets", label: "Snippets", icon: <Glyph name="textPlus" /> },
-  { value: "suggestions", label: "Suggestions", icon: <Glyph name="bulb" /> },
 ];
 
-const EMPTY: Record<Sub, { title: string; message: string; icon: ReactNode }> = {
+const EMPTY: Record<EmptyKind, { title: string; message: string; icon: ReactNode }> = {
   dictionary: {
     title: "No dictionary entries",
     message: "Add common terms, names, and preferred spellings.",
@@ -135,21 +135,20 @@ export default function Memory() {
           <Spinner size={13} /> <span>Loading memory entries…</span>
         </div>
       ) : sub === "dictionary" ? (
-        <DictionaryTab entries={data.dictionary} query={query} onError={fail} />
-      ) : sub === "snippets" ? (
-        <SnippetsTab entries={data.snippets} query={query} onError={fail} />
-      ) : (
-        <SuggestionsTab
+        <DictionaryTab
+          entries={data.dictionary}
           suggestions={data.suggestions}
           checks={data.editChecks}
           query={query}
           onError={fail}
           onReport={(text) => setFlash({ tone: "info", text })}
         />
+      ) : (
+        <SnippetsTab entries={data.snippets} query={query} onError={fail} />
       )}
 
       {/* Desktop only: moving Personal Memory between computers, which the Mac does over iCloud. */}
-      {!data.loading && sub !== "suggestions" && (
+      {!data.loading && (
         <Section>
           <Row label="Import and Export" hint="Moves your dictionary and snippets between computers as a JSON file.">
             <Button size="sm" className="st-btn" onClick={() => fileRef.current?.click()}>
@@ -177,7 +176,7 @@ export default function Memory() {
 
 /* ------------------------------------------------------------ shared bits -- */
 
-function Empty({ sub, searching }: { sub: Sub; searching: boolean }) {
+function Empty({ sub, searching }: { sub: EmptyKind; searching: boolean }) {
   const e = EMPTY[sub];
   const noun = sub === "dictionary" ? "dictionary" : sub === "snippets" ? "snippet" : "suggestion";
   return (
@@ -229,19 +228,89 @@ function focusEditor(input: HTMLElement | null) {
   input?.focus();
 }
 
+function CollapsibleSection({
+  title,
+  desc,
+  open,
+  onToggle,
+  accessory,
+  children,
+}: {
+  title: string;
+  desc?: ReactNode;
+  open: boolean;
+  onToggle: () => void;
+  accessory?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <section className={`set-section mem-collapsible ${open ? "is-open" : "is-collapsed"}`}>
+      <header className="set-section-head mem-collapse-head">
+        <span className="set-section-title">
+          {/* The heading holds the button (a button may not hold a heading);
+              both are named by the title, and aria-expanded says the state. */}
+          <h2 className="mem-collapse-title">
+            <button type="button" className="mem-collapse-btn" aria-expanded={open} onClick={onToggle}>
+              <Icon name={open ? "chevronDown" : "chevronRight"} size={12} />
+              <span className="mem-collapse-label">{title}</span>
+            </button>
+          </h2>
+          {desc && <InfoButton title={title} text={desc} />}
+        </span>
+        {accessory && <div className="set-section-accessory">{accessory}</div>}
+      </header>
+      {open && <div className="set-rows">{children}</div>}
+    </section>
+  );
+}
+
 /* ------------------------------------------------------------- dictionary -- */
 
-function DictionaryTab({ entries, query, onError }: { entries: DictionaryEntry[]; query: string; onError: (e: unknown) => void }) {
+function DictionaryTab({
+  entries,
+  suggestions,
+  checks,
+  query,
+  onError,
+  onReport,
+}: {
+  entries: DictionaryEntry[];
+  suggestions: LearningSuggestion[];
+  checks: EditCheck[];
+  query: string;
+  onError: (e: unknown) => void;
+  onReport: (text: string) => void;
+}) {
   const [source, setSource] = useState("");
   const [target, setTarget] = useState("");
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [editing, setEditing] = useState<DictionaryEntry | null>(null);
   const [busy, setBusy] = useState(false);
   const [deleting, setDeleting] = useState<DictionaryEntry | null>(null);
+  const [suggestionsOpen, setSuggestionsOpen] = useState(() => suggestions.length > 0);
+  const [dictionaryOpen, setDictionaryOpen] = useState(true);
+  const prevSuggestionCount = useRef(suggestions.length);
   const firstField = useRef<HTMLInputElement>(null);
   const usingExpress = useExpressInUse();
   const shown = useMemo(() => entries.filter((e) => matches(query, e.source, e.target)), [entries, query]);
+  const shownSuggestions = useMemo(
+    () => suggestions.filter((s) => matches(query, s.candidate_source, s.candidate_target)),
+    [suggestions, query],
+  );
   const valid = source.trim() !== "" && target.trim() !== "";
+
+  useEffect(() => {
+    if (prevSuggestionCount.current === 0 && suggestions.length > 0) {
+      setSuggestionsOpen(true);
+    }
+    prevSuggestionCount.current = suggestions.length;
+  }, [suggestions.length]);
+
+  useEffect(() => {
+    if (!query.trim()) return;
+    if (shownSuggestions.length > 0) setSuggestionsOpen(true);
+    if (shown.length > 0) setDictionaryOpen(true);
+  }, [query, shownSuggestions.length, shown.length]);
 
   const reset = () => {
     setSource("");
@@ -250,6 +319,7 @@ function DictionaryTab({ entries, query, onError }: { entries: DictionaryEntry[]
     setEditing(null);
   };
   const begin = (e: DictionaryEntry) => {
+    setDictionaryOpen(true);
     setEditing(e);
     setSource(e.source);
     setTarget(e.target);
@@ -291,9 +361,23 @@ function DictionaryTab({ entries, query, onError }: { entries: DictionaryEntry[]
         />
       </Section>
 
-      <Section
+      <SuggestionsCard
+        suggestions={suggestions}
+        shown={shownSuggestions}
+        checks={checks}
+        query={query}
+        open={suggestionsOpen}
+        onToggle={() => setSuggestionsOpen((v) => !v)}
+        onOpen={() => setSuggestionsOpen(true)}
+        onError={onError}
+        onReport={onReport}
+      />
+
+      <CollapsibleSection
         title="Dictionary"
         desc="What speech recognition hears, and how Orttaai should write it."
+        open={dictionaryOpen}
+        onToggle={() => setDictionaryOpen((v) => !v)}
         accessory={countLabel(entries.filter((e) => e.is_active).length, entries.length)}
       >
         <div className="mem-editor">
@@ -329,7 +413,7 @@ function DictionaryTab({ entries, query, onError }: { entries: DictionaryEntry[]
             ))}
           </div>
         )}
-      </Section>
+      </CollapsibleSection>
 
       <ConfirmDialog
         open={deleting !== null}
@@ -546,30 +630,35 @@ const CHECK_ICON: Record<EditCheck["outcome"], ReactNode> = {
   not_english: <Icon name="globe" size={13} />,
 };
 
-function SuggestionsTab({
+function SuggestionsCard({
   suggestions,
+  shown,
   checks,
   query,
+  open,
+  onToggle,
+  onOpen,
   onError,
   onReport,
 }: {
   suggestions: LearningSuggestion[];
+  shown: LearningSuggestion[];
   checks: EditCheck[];
   query: string;
+  open: boolean;
+  onToggle: () => void;
+  onOpen: () => void;
   onError: (e: unknown) => void;
   onReport: (text: string) => void;
 }) {
   const { settings } = useSettings();
   const platform = usePlatform();
   const [analyzing, setAnalyzing] = useState(false);
-  const shown = useMemo(
-    () => suggestions.filter((s) => matches(query, s.candidate_source, s.candidate_target)),
-    [suggestions, query],
-  );
   // Windows reads the text box through UI Automation, Linux through AT-SPI.
   const editsSupported = platform === "windows" || platform === "linux";
 
   const analyze = () => {
+    onOpen();
     setAnalyzing(true);
     memoryApi
       .analyzeHistory()
@@ -579,8 +668,60 @@ function SuggestionsTab({
   };
 
   return (
-    <>
-      <Section>
+    <CollapsibleSection
+      title="Suggestions"
+      desc="Words and phrases found from your edits or history that can become dictionary entries or snippets."
+      open={open}
+      onToggle={onToggle}
+      accessory={
+        <span className="mem-sugg-accessory">
+          <span className={`mem-sugg-count ${suggestions.length > 0 ? "has-pending" : ""}`}>
+            {suggestions.length} pending
+          </span>
+          <Button size="sm" className="st-btn" onClick={analyze} disabled={analyzing}>
+            {analyzing ? "Analyzing…" : "Analyze History"}
+          </Button>
+        </span>
+      }
+    >
+      {shown.length === 0 ? (
+        <Empty sub="suggestions" searching={query.trim() !== ""} />
+      ) : (
+        <div className="mem-table" role="table" aria-label="Suggestions">
+          <div className="mem-row mem-head mem-sugg" role="row">
+            <span>Type</span>
+            <span>Heard as</span>
+            <span>Suggested</span>
+            <span>Confidence</span>
+            <span />
+          </div>
+          {shown.map((s) => (
+            <div key={s.id} className="mem-row mem-sugg" role="row">
+              <span className="mem-type">
+                <span>{s.kind === "dictionary" ? "Dictionary" : "Snippet"}</span>
+                <span className="mem-origin">{s.origin === "edit" ? "Your edit" : "History"}</span>
+              </span>
+              <span className="mem-cell" title={s.candidate_source}>
+                {s.candidate_source}
+              </span>
+              <span className="mem-cell mem-target" title={s.evidence ?? s.candidate_target}>
+                {s.candidate_target.replace(/\n/g, " ")}
+              </span>
+              <span className="mem-used">{Math.round(s.confidence * 100)}%</span>
+              <span className="mem-actions">
+                <Button size="sm" variant="primary" className="st-btn" onClick={() => memoryApi.acceptSuggestion(s.id).catch(onError)}>
+                  Accept
+                </Button>
+                <Button size="sm" className="st-btn st-danger" onClick={() => memoryApi.dismissSuggestion(s.id).catch(onError)}>
+                  Reject
+                </Button>
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="mem-sugg-settings">
         <ToggleRow
           k="learn_from_edits"
           disabled={!editsSupported}
@@ -598,13 +739,17 @@ function SuggestionsTab({
           label="Prefer Local AI for Suggestions"
           hint="Uses your local model (Ollama or LM Studio, set in Model › AI Features) to propose dictionary words and snippets from your history. Nothing leaves this computer."
         />
-      </Section>
+      </div>
 
       {settings?.learn_from_edits && editsSupported && (
-        <Section
-          title="Learning from your edits"
-          desc="After each dictation, Orttaai watches the same text box for a few minutes. If you fix a misheard name or term in what you dictated, the fix appears below as a suggestion. Rewording and ordinary typos don't count. Only the outcome is kept here, never the text."
-        >
+        <div className="mem-sugg-checks">
+          <div className="mem-sugg-checks-head">
+            <span>Recent edit checks</span>
+            <InfoButton
+              title="Learning from your edits"
+              text="After each dictation, Orttaai watches the same text box for a few minutes. If you fix a misheard name or term in what you dictated, the fix appears above as a suggestion. Rewording and ordinary typos don't count. Only the outcome is kept here, never the text."
+            />
+          </div>
           {checks.length === 0 ? (
             <p className="mem-pad">
               Nothing checked yet. Dictate into any app; if you then fix a misheard name in the same box, Orttaai will notice.
@@ -621,55 +766,8 @@ function SuggestionsTab({
               ))}
             </ul>
           )}
-        </Section>
+        </div>
       )}
-
-      <Section
-        title="Suggestions"
-        desc="Words and phrases found in your history that could become dictionary entries or snippets."
-        accessory={
-          <Button size="sm" className="st-btn" onClick={analyze} disabled={analyzing}>
-            {analyzing ? "Analyzing…" : "Analyze History"}
-          </Button>
-        }
-      >
-        {shown.length === 0 ? (
-          <Empty sub="suggestions" searching={query.trim() !== ""} />
-        ) : (
-          <div className="mem-table" role="table" aria-label="Suggestions">
-            <div className="mem-row mem-head mem-sugg" role="row">
-              <span>Type</span>
-              <span>Heard as</span>
-              <span>Suggested</span>
-              <span>Confidence</span>
-              <span />
-            </div>
-            {shown.map((s) => (
-              <div key={s.id} className="mem-row mem-sugg" role="row">
-                <span className="mem-type">
-                  <span>{s.kind === "dictionary" ? "Dictionary" : "Snippet"}</span>
-                  <span className="mem-origin">{s.origin === "edit" ? "Your edit" : "History"}</span>
-                </span>
-                <span className="mem-cell" title={s.candidate_source}>
-                  {s.candidate_source}
-                </span>
-                <span className="mem-cell mem-target" title={s.evidence ?? s.candidate_target}>
-                  {s.candidate_target.replace(/\n/g, " ")}
-                </span>
-                <span className="mem-used">{Math.round(s.confidence * 100)}%</span>
-                <span className="mem-actions">
-                  <Button size="sm" variant="primary" className="st-btn" onClick={() => memoryApi.acceptSuggestion(s.id).catch(onError)}>
-                    Accept
-                  </Button>
-                  <Button size="sm" className="st-btn st-danger" onClick={() => memoryApi.dismissSuggestion(s.id).catch(onError)}>
-                    Reject
-                  </Button>
-                </span>
-              </div>
-            ))}
-          </div>
-        )}
-      </Section>
-    </>
+    </CollapsibleSection>
   );
 }

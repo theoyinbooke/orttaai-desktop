@@ -326,12 +326,17 @@ pub fn delete(id: &str) -> Result<()> {
 
 /// Name of the Express subfolder Orttaai creates inside a models folder.
 const EXPRESS_SUBDIR: &str = "express";
+/// Name of the built-in Polish engine's subfolder inside a models folder: the
+/// OrttaKey Polish Pro v3 model, the llama.cpp runtime, and the engine's PID
+/// file and GPU marker, all Orttaai's own.
+pub const POLISH_SUBDIR: &str = "polish";
 
 /// Every file or folder Orttaai downloaded into the models folder `dir` that
 /// is present now: catalog Whisper models (and their `.part` files), the
-/// Silero voice detector, and the Express and Word Boost model folders. Only
-/// known names are listed, so a user's own files in a custom models folder are
-/// never included, nor is `dir` itself. Doesn't create anything.
+/// Silero voice detector, the Express and Word Boost model folders, and the
+/// built-in Polish engine's folder. Only known names are listed, so a user's
+/// own files in a custom models folder are never included, nor is `dir`
+/// itself. Doesn't create anything.
 pub fn owned_paths_in(dir: &Path) -> Vec<PathBuf> {
     let mut names: Vec<String> = catalog()
         .into_iter()
@@ -340,6 +345,7 @@ pub fn owned_paths_in(dir: &Path) -> Vec<PathBuf> {
     names.push(crate::vad::SILERO_MODEL_FILE.to_string());
     names.push(format!("{}.part", crate::vad::SILERO_MODEL_FILE));
     names.push(".orttaai-write-test".to_string());
+    names.push(POLISH_SUBDIR.to_string());
     let mut paths: Vec<PathBuf> = names.into_iter().map(|n| dir.join(n)).collect();
     #[cfg(feature = "express")]
     {
@@ -1008,6 +1014,9 @@ mod tests {
         assert!(!got.contains(&dir.join("my-model.bin")));
         assert!(!got.contains(&dir), "never the folder itself");
         assert_eq!(got.len(), 3, "only what is present: {got:?}");
+        // The built-in Polish engine's folder, once it exists.
+        std::fs::create_dir_all(dir.join(POLISH_SUBDIR)).unwrap();
+        assert!(owned_paths_in(&dir).contains(&dir.join(POLISH_SUBDIR)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1019,6 +1028,12 @@ mod tests {
         std::fs::write(dir.join("vacation.jpg"), b"mine").unwrap();
         std::fs::create_dir_all(dir.join("my-folder")).unwrap();
         std::fs::write(dir.join("my-folder/keep.txt"), b"mine").unwrap();
+        // The built-in Polish engine: model, llama.cpp runtime, PID file.
+        let polish = dir.join(POLISH_SUBDIR);
+        std::fs::create_dir_all(polish.join("llama-b13171")).unwrap();
+        std::fs::write(polish.join("llama-b13171/llama-server"), b"x").unwrap();
+        std::fs::write(polish.join("orttakey-polish-pro-v3-q4_k_m.gguf"), b"m").unwrap();
+        std::fs::write(polish.join("llama-server.pid"), b"1\n/x\n2\n").unwrap();
         #[cfg(feature = "express")]
         {
             use crate::transcription::express::WORD_BOOST_ID;
@@ -1035,6 +1050,7 @@ mod tests {
         assert!(dir.is_dir(), "the models folder itself stays");
         assert!(dir.join("vacation.jpg").is_file());
         assert!(dir.join("my-folder/keep.txt").is_file());
+        assert!(!polish.exists(), "the Polish engine's folder goes");
         assert!(
             !dir.join(EXPRESS_SUBDIR).exists(),
             "empty express folder goes"

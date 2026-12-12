@@ -75,8 +75,8 @@ export default function DictationSettings() {
   if (!settings) return null;
 
   const hf = settings.hands_free_enabled;
-  // "Tap Right Ctrl" recordings are always hands-free, so they use the same limits.
-  const handsFreeLimits = hf || settings.right_ctrl_dictation_enabled;
+  // "Tap Right Ctrl" / "Tap Copilot Key" recordings are always hands-free, so they use the same limits.
+  const handsFreeLimits = hf || settings.right_ctrl_dictation_enabled || settings.copilot_key_dictation_enabled;
   // A custom stored value is only listed while silence stop is on (Mac).
   const silenceOptions = [
     { value: "off", label: "Off" },
@@ -99,13 +99,15 @@ export default function DictationSettings() {
   const expressChosen = settings.engine === "express";
   const expressModel = expressModels.find((m) => m.id === settings.express_model) ?? expressModels[0];
   const languageHint = expressChosen && expressModel
-    ? expressModel.id === "fluid-speech-pro-onnx"
-      ? "Express Pro dictates English and 24 more European languages: choose yours here. With Auto-detect or another language, dictation uses your Whisper model."
-      : expressModel.multilingual
-      ? "Express detects the language you speak by itself. This choice applies when Whisper is in use."
-      : expressInUse
-        ? "Express is English only. Pick another language and dictation uses your Whisper model instead."
-        : "Express is English only, so dictation in this language uses your Whisper model."
+    ? expressModel.id === "cohere-transcribe-2.0-nano-onnx"
+      ? "Express Core dictates 14 languages natively with automatic language detection. Other languages use your Whisper model."
+      : expressModel.id === "fluid-speech-pro-onnx"
+        ? "Express Fluid dictates English and 24 more European languages: choose yours here. With Auto-detect or another language, dictation uses your Whisper model."
+        : expressModel.multilingual
+          ? "Express detects the language you speak by itself. This choice applies when Whisper is in use."
+          : expressInUse
+            ? "Express Lite is English only. Pick another language and dictation uses your Whisper model instead."
+            : "Express Lite is English only, so dictation in this language uses your Whisper model."
     : "The language you speak. Auto-detect handles any language but is slower.";
   const rightCtrl = settings.right_ctrl_dictation_enabled;
   const rightCtrlError = snapshot?.right_ctrl_error ?? null;
@@ -143,6 +145,13 @@ export default function DictationSettings() {
           }
           disabled={!rightCtrl && !!rightCtrlError}
         />
+        {platform?.platform === "windows" && (
+          <ToggleRow
+            k="copilot_key_dictation_enabled"
+            label="Tap Copilot Key to Dictate"
+            hint="For newer laptops where the Copilot key replaced Right Ctrl (such as Surface Laptop Ultra). Tap the Copilot key once to start talking and tap again to insert—Orttaai intercepts it so Copilot won't open."
+          />
+        )}
         {rightCtrl && rightCtrlError && <Notice kind="warning">{rightCtrlError}</Notice>}
         {handsFreeLimits && (
           <>

@@ -180,6 +180,14 @@ fn app_info() -> AppInfo {
     }
 }
 
+/// Called by the updater just before it installs: stop the built-in Polish
+/// engine (llama-server). On Windows the installer ends the app with
+/// `std::process::exit`, which skips `RunEvent::Exit` and its shutdown.
+#[tauri::command]
+async fn prepare_update_install() {
+    let _ = tauri::async_runtime::spawn_blocking(orttaai_core::llm::embedded::shutdown).await;
+}
+
 /// The first-run / "Run Setup" window: its own fixed 600 x 750 window, as on the
 /// Mac, not a page inside the main window.
 pub(crate) fn open_setup(app: &AppHandle) -> tauri::Result<()> {
@@ -501,6 +509,9 @@ pub fn run() {
             wire_learn_from_edits(app.handle());
             sync_launch_at_login(app.handle(), &Settings::load_or_default());
             engine::on_app_ready(app.handle());
+            // A built-in Polish engine an earlier session left running (it
+            // crashed or was killed) is stopped now rather than at first use.
+            std::thread::spawn(orttaai_core::llm::embedded::reap_stale_server);
             // Orttaai Link: sync with Orttaai on a Mac once linked.
             link::start(app.handle());
             // The main window starts hidden: a new install sees only the setup
@@ -534,6 +545,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             // == shell ==
             app_info,
+            prepare_update_install,
             open_setup_window,
             finish_setup,
             settings_cmds::get_settings,
@@ -710,8 +722,13 @@ pub fn run() {
             coach::coach_start_ollama,
             coach::coach_save_card,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                orttaai_core::llm::embedded::shutdown();
+            }
+        });
 }
 
 #[cfg(test)]

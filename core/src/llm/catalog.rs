@@ -117,7 +117,7 @@ pub const POLISH_PRO_V3_FILE: &str = "orttakey-polish-pro-v3-q4_k_m.gguf";
 pub const POLISH_PRO_V3_BYTES: u64 = 291_122_848;
 /// Credit and license note.
 pub const POLISH_PRO_V3_CREDIT: &str =
-    "OrttaKey Polish Pro v3 (Qwen3-0.6B 28L, 32k vocab, Apache 2.0). Runs on your own computer through your local AI server (requires llama.cpp b11552+ for 32k vocab parity).";
+    "OrttaKey Polish Pro v3 (Qwen3-0.6B 28L, 32k vocab, Apache 2.0). Downloads directly from Hugging Face and runs built-in on your computer — no Ollama or LM Studio required.";
 
 /// Ollama pulls the exact v3 GGUF from Hugging Face without colliding with v2.
 pub fn polish_pro_v3_ollama_model() -> String {

@@ -36,7 +36,9 @@ sherpa-onnx = { version = "2.0.1", optional = true }
 ort-sys = { version = "=2.0.0-rc.15", default-features = false, features = ["disable-linking", "api-22"], optional = true }
 rustfft = { version = "6", optional = true }
 bzip2 = { version = "0.4", optional = true }
+flate2 = { version = "1", optional = true }
 tar = { version = "0.4", optional = true }
+zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
 # Model download verification (pure Rust).
 sha2 = { version = "0.10", optional = true }
 # Real OS clipboard for paste injection / selection capture. Images are only
@@ -56,7 +58,9 @@ cpal-audio = ["dep:cpal", "dep:rubato"]
 injection = ["dep:enigo", "dep:arboard", "dep:windows-sys"]
 # windows-sys (target-gated) drives the win32 message pump the hotkey needs.
 hotkey = ["dep:global-hotkey", "dep:windows-sys"]
-models = ["dep:ureq", "dep:sha2"]
+# windows-sys (target-gated) puts the built-in Polish engine (llama-server) in a
+# kill-on-close Job Object and checks a stale one's process before stopping it.
+models = ["dep:ureq", "dep:sha2", "dep:flate2", "dep:tar", "dep:zip", "dep:windows-sys"]
 # Parakeet TDT via sherpa-onnx (the Mac "Express" engine). Downloads prebuilt
 # sherpa-onnx static libs at build time.
 express = ["dep:sherpa-onnx", "dep:ort-sys", "dep:rustfft", "dep:bzip2", "dep:tar", "models"]
@@ -86,7 +90,8 @@ serde_json = "1"
 
 [target."cfg(windows)".dependencies]
 # Also the low-level keyboard/mouse hooks behind "Tap Right Ctrl".
-windows-sys = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Memory"], optional = true }
+# Job Objects (+ Security for CreateJobObjectW): the built-in Polish engine dies with the app.
+windows-sys = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_JobObjects", "Win32_Security"], optional = true }
 # UI Automation (secure-field detection) + foreground-window/process (focused
 # app capture) on Windows. Only compiled on Windows; the Linux host never builds it.
 windows = { version = "0.61", features = [
@@ -100,6 +105,11 @@ windows = { version = "0.61", features = [
     "Win32_System_SystemInformation",
     "Win32_Storage_FileSystem",
 ] }
+
+# Checking for and stopping a built-in Polish engine (llama-server) an earlier
+# session left running (kill(2)).
+[target."cfg(unix)".dependencies]
+libc = "0.2"
 
 # Focused-app capture on X11 (no Wayland equivalent). Compiled on all Linux.
 [target."cfg(target_os = \"linux\")".dependencies]

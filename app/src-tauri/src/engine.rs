@@ -557,10 +557,11 @@ fn start_right_keys(app: &AppHandle, settings: &Settings, tx: &Sender<Cmd>) {
     let state = app.state::<EngineState>();
     let reason = orttaai_core::hotkey::right_ctrl::unavailable_reason();
     let want_ctrl = settings.right_ctrl_dictation_enabled;
+    let want_copilot = cfg!(windows) && settings.copilot_key_dictation_enabled;
     let want_shift = settings.right_shift_edit_enabled && settings.edit_commands_enabled;
     state.right_ctrl_watched.store(false, Ordering::SeqCst);
     state.right_shift_watched.store(false, Ordering::SeqCst);
-    if !(want_ctrl || want_shift) || reason.is_some() {
+    if !(want_ctrl || want_copilot || want_shift) || reason.is_some() {
         publish_snapshot(app, |s| {
             s.right_ctrl_active = false;
             s.right_shift_active = false;
@@ -570,12 +571,20 @@ fn start_right_keys(app: &AppHandle, settings: &Settings, tx: &Sender<Cmd>) {
         return;
     }
     let ctrl_tx = tx.clone();
+    let copilot_tx = tx.clone();
     let shift_tx = tx.clone();
     let taps = Taps {
         right_ctrl: want_ctrl.then(|| -> orttaai_core::hotkey::right_ctrl::TapCallback {
             Box::new(move || {
                 if accept_right_ctrl_tap(TapSource::Hook) {
                     let _ = ctrl_tx.send(Cmd::RightCtrlTap);
+                }
+            })
+        }),
+        copilot: want_copilot.then(|| -> orttaai_core::hotkey::right_ctrl::TapCallback {
+            Box::new(move || {
+                if accept_right_ctrl_tap(TapSource::Hook) {
+                    let _ = copilot_tx.send(Cmd::RightCtrlTap);
                 }
             })
         }),
@@ -593,9 +602,17 @@ fn start_right_keys(app: &AppHandle, settings: &Settings, tx: &Sender<Cmd>) {
             let no_key = |key: RightKey| {
                 missing(key).then(|| format!("This keyboard layout has no {} key.", key.name()))
             };
-            let ctrl = want_ctrl && !missing(RightKey::Ctrl);
+            let ctrl = (want_ctrl && !missing(RightKey::Ctrl))
+                || (want_copilot && !missing(RightKey::Copilot));
             let shift = want_shift && !missing(RightKey::Shift);
-            let (ctrl_error, shift_error) = (no_key(RightKey::Ctrl), no_key(RightKey::Shift));
+            let (ctrl_error, shift_error) = (
+                if want_ctrl {
+                    no_key(RightKey::Ctrl)
+                } else {
+                    None
+                },
+                no_key(RightKey::Shift),
+            );
             *state.right_ctrl.lock().unwrap() = Some(listener);
             state.right_ctrl_watched.store(ctrl, Ordering::SeqCst);
             state.right_shift_watched.store(shift, Ordering::SeqCst);
@@ -1409,6 +1426,16 @@ pub fn position_panel(app: &tauri::App) {
     }
 }
 
+/// Rebuild the active dictation pipeline & voice-edit rewriter (e.g. right
+/// after downloading the built-in Polish Pro v3 model).
+pub fn reload_pipeline(app: &AppHandle) {
+    let state = app.state::<EngineState>();
+    if state.running.load(Ordering::SeqCst) {
+        let s = Settings::load_or_default();
+        state.send(Cmd::Reconfigure(Box::new(s)));
+    }
+}
+
 /// React to a settings save: re-register shortcuts, apply dictation settings
 /// live, reload the model, follow the audio device in the level meter.
 pub fn on_settings_changed(app: &AppHandle, old: &Settings, new: &Settings) {
@@ -1420,6 +1447,7 @@ pub fn on_settings_changed(app: &AppHandle, old: &Settings, new: &Settings) {
             || old.edit_shortcut != new.edit_shortcut
             || old.edit_commands_enabled != new.edit_commands_enabled
             || old.right_ctrl_dictation_enabled != new.right_ctrl_dictation_enabled
+            || old.copilot_key_dictation_enabled != new.copilot_key_dictation_enabled
             || old.right_shift_edit_enabled != new.right_shift_edit_enabled;
         if shortcuts_changed && !state.hotkeys_suspended.load(Ordering::SeqCst) {
             let app2 = app.clone();

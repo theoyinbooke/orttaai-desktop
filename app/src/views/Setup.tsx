@@ -388,12 +388,16 @@ function EngineStep({ onReady }: { onReady: (ready: boolean) => void }) {
   const whisper = models.find((m) => m.recommended) ?? models.find((m) => m.id === settings?.model_id);
   const language = (settings?.dictation_language ?? "en").toLowerCase();
   const english = language.startsWith("en");
+  const isCohere = expressModel?.id === "cohere-transcribe-2.0-nano-onnx";
+  const COHERE_LANGS = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"];
   // Rust `Settings::express_active`: English, or one of a multilingual model's
-  // languages ("auto" only for Parakeet v3; Express Pro needs a chosen one).
+  // languages ("auto" for Express Core and Parakeet v3; Express Fluid needs a chosen one).
   const expressCovers =
     !!expressModel &&
     (english ||
-      (expressModel.multilingual &&
+      (isCohere && (language === "auto" || COHERE_LANGS.includes(language))) ||
+      (!isCohere &&
+        expressModel.multilingual &&
         (EXPRESS_LANGUAGES.includes(language) || (language === "auto" && expressModel.id !== "fluid-speech-pro-onnx"))));
   const expressAvailable = expressCovers;
   const running = engine === "idle" || engine === "recording" || engine === "processing";
@@ -480,14 +484,14 @@ function EngineStep({ onReady }: { onReady: (ready: boolean) => void }) {
       {expressModel && (
         <EngineChoice
           icon="bolt"
-          title={expressModel.id === "fluid-speech-pro-onnx" ? "Express Pro" : "Express"}
+          title={isCohere ? "Express Core" : expressModel.id === "fluid-speech-pro-onnx" ? "Express Fluid" : "Express"}
           badge={expressCovers ? "Recommended" : null}
-          subtitle={`${expressModel.id === "fluid-speech-pro-onnx" ? "Fluid Speech Pro" : expressModel.name.replace(/^Express · /, "")} + Word Boost`}
+          subtitle={`${isCohere ? "Cohere Transcribe 2.0 Nano" : expressModel.id === "fluid-speech-pro-onnx" ? "Fluid Speech Pro" : expressModel.name.replace(/^Express · /, "")} + Word Boost`}
           detail={
             expressCovers
-              ? `Fastest dictation, best with names. ${expressModel.multilingual ? "25 European languages" : "English only"}, ${formatBytes(expressModel.approx_size_mb * 1024 * 1024)}.`
+              ? `Fastest dictation, best with names. ${isCohere ? "14 languages + auto-detect" : expressModel.multilingual ? "25 European languages" : "English only"}, ${formatBytes(expressModel.approx_size_mb * 1024 * 1024)}.`
               : expressModel.multilingual
-                ? "Doesn't cover this language. Choose one of its 25 languages to use it."
+                ? `Doesn't cover this language. Choose one of its ${isCohere ? "14" : "25"} languages to use it.`
                 : "English only. Set dictation to English to use it."
           }
           selected={usingExpress}

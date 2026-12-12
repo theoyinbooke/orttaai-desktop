@@ -21,8 +21,10 @@ pub trait Transcriber: Send + Sync {
 
     /// The recognizer's own output for `samples`, with each token's start
     /// time: no Word Boost, sound anchors or clean-up yet. Express decodes
-    /// live segments this way and joins them (see [`crate::stitch`]).
-    fn decode_raw(&self, _samples: &[f32]) -> Result<RawDecode> {
+    /// live segments this way and joins them (see [`crate::stitch`]). `opts`
+    /// are the dictation's, as [`Transcriber::transcribe`] gets them (its
+    /// language above all).
+    fn decode_raw(&self, _samples: &[f32], _opts: &DecodeOptions) -> Result<RawDecode> {
         Err(crate::error::CoreError::NotImplemented("raw decodes"))
     }
 
@@ -37,6 +39,14 @@ pub trait Transcriber: Send + Sync {
     /// How this engine decodes while the speaker is still talking.
     fn live_mode(&self) -> crate::live::LiveMode {
         crate::live::LiveMode::Off
+    }
+
+    /// Whether an in-flight decode can be aborted mid-flight when the speaker
+    /// keeps talking past a pause. Engines that cannot abort mid-decode (e.g.
+    /// sherpa-onnx transducers) must not run speculative early decodes that
+    /// lock the recognizer and stall finalization behind a stale decode.
+    fn supports_cancel(&self) -> bool {
+        true
     }
 
     /// Word Boost (Express): the dictionary words to listen for, snapshotted
@@ -308,6 +318,8 @@ mod tests {
     }
 }
 
+#[cfg(feature = "express")]
+pub mod cohere;
 #[cfg(feature = "express")]
 pub mod express;
 #[cfg(feature = "express")]

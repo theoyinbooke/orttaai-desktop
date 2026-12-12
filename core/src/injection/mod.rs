@@ -19,7 +19,8 @@ use crate::clipboard::Clipboard;
 use crate::error::{CoreError, Result};
 use crate::settings::InjectionMode;
 use crate::types::{InjectionMethod, InjectionResult, SecureFieldStatus};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 pub mod edit_watch;
@@ -189,28 +190,69 @@ pub fn auto_pastes(text: &str) -> bool {
     text.contains('\n') || text.chars().count() >= AUTO_PASTE_MIN_CHARS
 }
 
+/// A clipboard restore a paste left for after the target app has read the
+/// pasted text. Its own thread runs it when it's due, unless the next use of
+/// the clipboard runs it first ([`InjectionService::flush_restore`]): the
+/// clipboard keeps a single saved copy, so saving again before it ran would
+/// save our pasted text over what the user had.
+struct PendingRestore {
+    /// The paste that left it, so an older paste's thread leaves it alone.
+    gen: u64,
+    due: Instant,
+    preserve: bool,
+    /// The PRIMARY selection a Shift+Insert paste replaced.
+    primary: Option<Option<String>>,
+}
+
+impl PendingRestore {
+    fn run(&self, clipboard: &dyn Clipboard) {
+        if self.preserve {
+            if let Err(e) = clipboard.restore() {
+                tracing::warn!("couldn't restore the clipboard: {e}");
+            }
+        }
+        if let Some(held) = &self.primary {
+            if let Err(e) = clipboard.set_primary(held.as_deref()) {
+                tracing::warn!("couldn't restore the selection: {e}");
+            }
+        }
+    }
+}
+
 /// Portable delivery policy over a key sender and a clipboard.
 pub struct InjectionService {
     injector: Box<dyn TextInjector>,
-    clipboard: Box<dyn Clipboard>,
+    clipboard: std::sync::Arc<dyn Clipboard>,
     config: InjectionConfig,
     /// Test seam: real sleeps by default.
     sleep: Box<dyn Fn(Duration) + Send + Sync>,
+    /// Restore the saved clipboard asynchronously after `RESTORE_DELAY_MS` so
+    /// dictation returns to Idle immediately after Ctrl+V lands.
+    restore_async: bool,
+    /// Monotonic paste generation, telling a restore thread whether the
+    /// pending restore is still its own.
+    paste_gen: AtomicU64,
+    /// The restore the last paste left, until it has run (or was cancelled).
+    pending_restore: Arc<Mutex<Option<PendingRestore>>>,
 }
 
 impl InjectionService {
     pub fn new(injector: Box<dyn TextInjector>, clipboard: Box<dyn Clipboard>) -> Self {
         Self {
             injector,
-            clipboard,
+            clipboard: std::sync::Arc::from(clipboard),
             config: InjectionConfig::default(),
             sleep: Box::new(std::thread::sleep),
+            restore_async: true,
+            paste_gen: AtomicU64::new(0),
+            pending_restore: Arc::default(),
         }
     }
 
-    /// Replace the sleep function (tests skip real waits).
+    /// Replace the sleep function (tests skip real waits and run restore synchronously).
     pub fn with_sleep(mut self, sleep: impl Fn(Duration) + Send + Sync + 'static) -> Self {
         self.sleep = Box::new(sleep);
+        self.restore_async = false;
         self
     }
 
@@ -245,8 +287,32 @@ impl InjectionService {
     }
 
     /// Put `text` on the clipboard and leave it there (manual-paste recovery).
+    /// A restore an earlier paste left pending is dropped, so it can't replace
+    /// the text.
     pub fn leave_on_clipboard(&self, text: &str) -> bool {
+        self.lock_pending_restore().take();
         self.clipboard.set_text(text).is_ok()
+    }
+
+    fn lock_pending_restore(&self) -> MutexGuard<'_, Option<PendingRestore>> {
+        self.pending_restore
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Run the restore an earlier paste left pending now, before the clipboard
+    /// is saved or staged again. It first waits out the rest of that restore's
+    /// delay, so the app that paste went to still reads the pasted text. The
+    /// lock is held throughout, so a restore thread can't run it as well.
+    fn flush_restore(&self) {
+        let mut pending = self.lock_pending_restore();
+        if let Some(restore) = pending.take() {
+            let wait = restore.due.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                (self.sleep)(wait);
+            }
+            restore.run(&*self.clipboard);
+        }
     }
 
     /// Deliver `text` to the focused app (whose name, when known, picks the
@@ -313,6 +379,10 @@ impl InjectionService {
     }
 
     fn paste(&self, text: &str, chord: PasteChord) -> Result<()> {
+        // An earlier paste's restore goes first: saving now would save that
+        // paste's text over what the user had.
+        self.flush_restore();
+        let gen = self.paste_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let preserve = self.config.preserve_clipboard;
         if preserve {
             if let Err(e) = self.clipboard.save() {
@@ -340,16 +410,33 @@ impl InjectionService {
             return Err(e);
         }
         if preserve || primary.is_some() {
-            (self.sleep)(Duration::from_millis(RESTORE_DELAY_MS));
-        }
-        if preserve {
-            if let Err(e) = self.clipboard.restore() {
-                tracing::warn!("couldn't restore the clipboard: {e}");
-            }
-        }
-        if let Some(held) = &primary {
-            if let Err(e) = self.clipboard.set_primary(held.as_deref()) {
-                tracing::warn!("couldn't restore the selection: {e}");
+            let delay = Duration::from_millis(RESTORE_DELAY_MS);
+            let restore = PendingRestore {
+                gen,
+                due: Instant::now() + delay,
+                preserve,
+                primary,
+            };
+            if self.restore_async {
+                // Left pending, so a paste or selection capture that comes
+                // before the thread wakes runs it first.
+                *self.lock_pending_restore() = Some(restore);
+                let clipboard = Arc::clone(&self.clipboard);
+                let pending = Arc::clone(&self.pending_restore);
+                let _ = std::thread::Builder::new()
+                    .name("orttaai-clipboard-restore".into())
+                    .spawn(move || {
+                        std::thread::sleep(delay);
+                        let mut pending = pending.lock().unwrap_or_else(PoisonError::into_inner);
+                        if pending.as_ref().is_some_and(|r| r.gen == gen) {
+                            if let Some(restore) = pending.take() {
+                                restore.run(&*clipboard);
+                            }
+                        }
+                    });
+            } else {
+                (self.sleep)(delay);
+                restore.run(&*self.clipboard);
             }
         }
         Ok(())
@@ -365,6 +452,10 @@ impl InjectionService {
             return SelectionCapture::BlockedSecureField;
         }
         (self.sleep)(Duration::from_millis(SELECTION_SETTLE_MS));
+        // A paste's pending restore runs first: saving now would save the
+        // pasted text over the user's clipboard, and the restore would land
+        // mid-capture, where its text would read as the selection.
+        self.flush_restore();
         let _ = self.clipboard.save();
         let sentinel = format!(
             "\u{2063}orttaai-selection-{}",
@@ -961,6 +1052,78 @@ mod tests {
         s.set_config(cfg(InjectionMode::Paste, true));
         s.deliver("dictated", Some("firefox"));
         assert!(clip.primary_history().is_empty());
+    }
+
+    /// A service with real sleeps, so pastes restore the clipboard from their
+    /// own thread as they do in the app.
+    fn async_service(injector: MockTextInjector, clip: Arc<MockClipboard>) -> InjectionService {
+        let mut s = InjectionService::new(Box::new(injector), Box::new(clip));
+        s.set_config(cfg(InjectionMode::Paste, true));
+        s
+    }
+
+    fn wait_for_clipboard(clip: &MockClipboard, want: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if clip.get_text().unwrap().as_deref() == Some(want) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn a_selection_capture_right_after_a_paste_keeps_the_users_clipboard() {
+        let clip = Arc::new(MockClipboard::with_text("user's copy"));
+        let inj = MockTextInjector::new()
+            .with_clipboard(clip.clone())
+            .with_selection("picked words");
+        let log = inj.log();
+        let s = async_service(inj, clip.clone());
+        assert_eq!(
+            s.deliver("dictated", Some("firefox")).result,
+            InjectionResult::Success
+        );
+        // A voice edit before the paste's restore has run.
+        assert_eq!(
+            s.capture_selection(),
+            SelectionCapture::Captured("picked words".into())
+        );
+        assert_eq!(log.last().as_deref(), Some("dictated"));
+        assert_eq!(clip.get_text().unwrap().as_deref(), Some("user's copy"));
+        // The paste's own restore thread finds nothing left to do.
+        std::thread::sleep(Duration::from_millis(RESTORE_DELAY_MS * 2));
+        assert_eq!(clip.get_text().unwrap().as_deref(), Some("user's copy"));
+    }
+
+    #[test]
+    fn back_to_back_pastes_still_restore_the_users_clipboard() {
+        let clip = Arc::new(MockClipboard::with_text("user's copy"));
+        let inj = MockTextInjector::new().with_clipboard(clip.clone());
+        let log = inj.log();
+        let s = async_service(inj, clip.clone());
+        s.deliver("first", Some("firefox"));
+        s.deliver("second", Some("firefox"));
+        assert_eq!(log.all(), vec!["first", "second"]);
+        assert!(
+            wait_for_clipboard(&clip, "user's copy"),
+            "the second paste saved the first one's text instead of the user's"
+        );
+    }
+
+    #[test]
+    fn text_left_on_the_clipboard_outlasts_a_pending_restore() {
+        let clip = Arc::new(MockClipboard::with_text("user's copy"));
+        let inj = MockTextInjector::new().with_clipboard(clip.clone());
+        let s = async_service(inj, clip.clone());
+        s.deliver("pasted", Some("firefox"));
+        assert!(s.leave_on_clipboard("for a manual paste"));
+        std::thread::sleep(Duration::from_millis(RESTORE_DELAY_MS * 2));
+        assert_eq!(
+            clip.get_text().unwrap().as_deref(),
+            Some("for a manual paste")
+        );
     }
 
     #[test]

@@ -48,6 +48,29 @@ pub const MAX_DETAIL_LENGTH: usize = 140;
 /// at most three highlights, the ones people will notice, in plain words.
 pub const RELEASES: &[Release] = &[
     Release {
+        version: "1.25.0",
+        items: &[
+            Item {
+                id: "1.25.0-express-core",
+                title: "Express Core in 14 languages",
+                detail: "Cohere Transcribe 2.0 Nano now runs on your PC with automatic language detection and sharper accuracy across 14 languages.",
+                art: Art::Symbol("globe"),
+            },
+            Item {
+                id: "1.25.0-polish-built-in",
+                title: "Polish Pro v3, built in",
+                detail: "Our 291 MB polish model now runs inside Orttaai, so clean dictation and voice edits work without Ollama or LM Studio.",
+                art: Art::Symbol("bolt"),
+            },
+            Item {
+                id: "1.25.0-finds-your-mac",
+                title: "Finds your Mac more reliably",
+                detail: "Link now finds your Mac even when Wi-Fi or Windows Firewall blocks Bonjour. Update your Mac to Orttaai 1.25 too.",
+                art: Art::Symbol("devices"),
+            },
+        ],
+    },
+    Release {
         version: "1.24.0",
         items: &[
             Item {

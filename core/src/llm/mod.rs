@@ -13,6 +13,11 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 pub mod catalog;
+// The built-in Polish Pro v3 runner downloads its model and llama-server into
+// the models folder (`models`) and talks to llama-server over HTTP (`ollama`),
+// so it exists only with both (the app always enables them through `full`).
+#[cfg(all(feature = "models", feature = "ollama"))]
+pub mod embedded;
 #[cfg(feature = "ollama")]
 mod http;
 pub mod lmstudio;
@@ -479,6 +484,17 @@ impl LlmClient for UnavailableClient {
 /// Only local endpoints and local models are ever used ([`policy`]).
 pub fn client_from_settings(s: &Settings) -> Arc<dyn LlmClient> {
     client_for(s.llm_provider, s.llm_endpoint())
+}
+
+/// The client for OrttaKey Polish Pro v3: prefers the built-in standalone
+/// `llama.cpp` runner whenever downloaded locally (zero Ollama / LM Studio
+/// required), falling back to the configured external server if installed there.
+pub fn polish_pro_v3_client(s: &Settings) -> Arc<dyn LlmClient> {
+    #[cfg(all(feature = "models", feature = "ollama"))]
+    if embedded::is_installed() {
+        return Arc::new(embedded::EmbeddedLlamaClient::new());
+    }
+    client_from_settings(s)
 }
 
 /// A client for an explicit provider + endpoint (e.g. a connection test

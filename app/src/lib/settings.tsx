@@ -36,6 +36,8 @@ export type Settings = {
   hands_free_max_secs: number;
   /** Tap Right Ctrl to start, tap again to insert (Mac: Right Option). */
   right_ctrl_dictation_enabled: boolean;
+  /** Windows Copilot key (Win+Shift+F23) tap to dictate, for laptops without Right Ctrl. */
+  copilot_key_dictation_enabled: boolean;
   max_recording_secs: number;
   dictation_language: string;
   audio_device: string | null;

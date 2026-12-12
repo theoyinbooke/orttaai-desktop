@@ -9,7 +9,7 @@
 //! so changes apply without a restart.
 
 use orttaai_core::coordinator::{EditRewriter, PipelineOutput, TranscriptPipeline};
-use orttaai_core::llm::{client_from_settings, LlmClient};
+use orttaai_core::llm::{client_from_settings, polish_pro_v3_client, LlmClient};
 use orttaai_core::memory::MemoryService;
 use orttaai_core::polish::{PolishOptions, Polisher};
 use orttaai_core::settings::Settings;
@@ -95,10 +95,13 @@ pub fn build_pipeline(settings: &Settings) -> Box<dyn TranscriptPipeline> {
     let polisher = settings.polish_enabled.then(|| {
         let opts = PolishOptions::from_settings(settings);
         let protected = processor.vocabulary_terms();
-        Polisher::new(
-            client_from_settings(settings),
-            opts.with_protected_words(protected),
-        )
+        let client = if settings.polish_engine == orttaai_core::settings::PolishEngine::PolishProV3
+        {
+            polish_pro_v3_client(settings)
+        } else {
+            client_from_settings(settings)
+        };
+        Polisher::new(client, opts.with_protected_words(protected))
     });
     Box::new(AppPipeline {
         processor,
@@ -144,14 +147,19 @@ pub fn build_rewriter(settings: &Settings) -> Option<Box<dyn EditRewriter>> {
     if !settings.edit_commands_enabled {
         return None;
     }
-    let client = client_from_settings(settings);
+    let mut client = client_from_settings(settings);
     let mut word_hints = Vec::new();
     let v3_model = if settings.polish_engine == orttaai_core::settings::PolishEngine::PolishProV3 {
-        client
+        let v3_client = polish_pro_v3_client(settings);
+        let found = v3_client
             .list_models()
             .ok()
             .map(|models| models.into_iter().map(|m| m.name).collect::<Vec<_>>())
-            .and_then(|names| orttaai_core::llm::catalog::installed_polish_pro_v3(&names))
+            .and_then(|names| orttaai_core::llm::catalog::installed_polish_pro_v3(&names));
+        if found.is_some() {
+            client = v3_client;
+        }
+        found
     } else {
         None
     };

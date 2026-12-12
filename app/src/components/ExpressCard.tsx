@@ -564,6 +564,7 @@ export default function ExpressCard({ onShowPolishSettings }: { onShowPolishSett
   /** The model the picker shows: the one being switched to, if any. */
   const shownModelId = (downloading && enableAfterDownload.current) || selected?.id;
   const shownModel = models.find((m) => m.id === shownModelId) ?? selected;
+  const cohere = shownModel?.id === "cohere-transcribe-2.0-nano-onnx";
   const pro = shownModel?.id === "fluid-speech-pro-onnx";
   const english = settings.dictation_language === "en";
 
@@ -596,7 +597,7 @@ export default function ExpressCard({ onShowPolishSettings }: { onShowPolishSett
 
   const polishModel =
     settings.polish_engine === "polish_pro_v3"
-      ? `OrttaKey Polish Pro v3 on ${providerName}`
+      ? "OrttaKey Polish Pro v3 (built-in)"
       : settings.polish_engine === "s1_mini"
         ? `S1-mini on ${providerName}`
         : `${settings.polish_model} on ${providerName}`;
@@ -618,14 +619,14 @@ export default function ExpressCard({ onShowPolishSettings }: { onShowPolishSett
   return (
     <MCard
       title="Express Engine"
-      info="The speech models the Mac's Express engine runs, here on your CPU through ONNX Runtime: Fluid Speech Mini for English, and Express Pro (Fluid Speech Pro) for English and 24 more European languages. NVIDIA Parakeet v3 is also offered. They're typically several times faster than Whisper without a GPU. Your Whisper model stays selected for when Express is off."
+      info="Fast local speech models through ONNX Runtime: Express Core (Cohere Transcribe 2.0 Nano, 14 languages + auto-detect), Express Lite (Fluid Speech Mini, English), and Express Fluid (Fluid Speech Pro, 25 European languages). Your Whisper model stays selected for when Express is off."
       accessory={chip}
     >
       <DetailRow
         title="Use Express for dictation"
         detail={
           shownModel
-            ? `${shownModel.multilingual ? "25 European languages" : "English only"}. Downloads ${size} once.`
+            ? `${cohere ? "14 languages + auto-detect" : shownModel.multilingual ? "25 European languages" : "English only"}. Downloads ${size} once.`
             : "Checking the Express models…"
         }
       >
@@ -731,9 +732,11 @@ export default function ExpressCard({ onShowPolishSettings }: { onShowPolishSett
         )}
       </div>
       <p className="mset-foot mset-foot-top">
-        {fluid
-          ? `${pro ? "Fluid Speech Pro" : "Fluid Speech Mini"} by FluidVoice, built on NVIDIA Parakeet TDT 0.6B v3 and Moondream Parakeet Ultra (CC BY 4.0), run through ONNX Runtime${pro ? " with sherpa-onnx" : ""}.`
-          : "NVIDIA Parakeet TDT 0.6B (CC BY 4.0), run through ONNX Runtime with sherpa-onnx."}
+        {cohere
+          ? "Cohere Transcribe 2.0 Nano by Cohere Labs (Apache 2.0), with built-in alignment head, run through ONNX Runtime."
+          : fluid
+            ? `${pro ? "Fluid Speech Pro" : "Fluid Speech Mini"} by FluidVoice, built on NVIDIA Parakeet TDT 0.6B v3 and Moondream Parakeet Ultra (CC BY 4.0), run through ONNX Runtime${pro ? " with sherpa-onnx" : ""}.`
+            : "NVIDIA Parakeet TDT 0.6B (CC BY 4.0), run through ONNX Runtime with sherpa-onnx."}
       </p>
       <ConfirmDialog
         open={!!confirm}

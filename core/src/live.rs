@@ -329,20 +329,23 @@ impl EarlyDecode {
 
     /// Decode the tail of a recording with Express live segments: `window`
     /// starts at sample `window_start` (the segments' context before
-    /// `base`) and runs to the end of what was recorded.
+    /// `base`) and runs to the end of what was recorded. `options` are the
+    /// dictation's (its language), unprompted like every live piece.
     pub fn start_raw(
         base: usize,
         window_start: usize,
         window: Vec<f32>,
         pause: Pause,
         transcriber: &Arc<dyn Transcriber>,
+        options: &DecodeOptions,
     ) -> Option<Self> {
         let covered = window_start + window.len();
         let transcriber = Arc::clone(transcriber);
         let offset = window_start as f32 / SAMPLE_RATE as f32;
+        let options = live_options(options);
         Self::run(base, covered, pause, move || {
             transcriber
-                .decode_raw(&window)
+                .decode_raw(&window, &options)
                 .map(|raw| Early::Raw(crate::stitch::shifted(raw, offset)))
         })
     }
@@ -428,6 +431,9 @@ pub struct LiveSession {
     inflight: Option<Inflight>,
     /// What decodes Express segments (kept for a retry).
     transcriber: Option<Arc<dyn Transcriber>>,
+    /// The options segments decode with: the dictation's (its language),
+    /// unprompted (kept for a retry).
+    segment_options: DecodeOptions,
 }
 
 impl LiveSession {
@@ -440,6 +446,7 @@ impl LiveSession {
             committed_samples: 0,
             inflight: None,
             transcriber: None,
+            segment_options: DecodeOptions::default(),
         }
     }
 
@@ -586,6 +593,7 @@ impl LiveSession {
             let retry = retry_start(from, audio, committed)
                 .map(|r| (r, audio[r - from..end - from].to_vec()));
             self.transcriber = Some(Arc::clone(&transcriber));
+            self.segment_options = live_options(options);
             return self.spawn_segment(committed, committed + len, start, window, retry);
         } else {
             let Some(len) = next_commit(pending, self.mode) else {
@@ -633,9 +641,10 @@ impl LiveSession {
             return false;
         };
         let clip = window.clone();
+        let options = self.segment_options.clone();
         let handle = std::thread::Builder::new()
             .name("orttaai-live-decode".into())
-            .spawn(move || transcriber.decode_raw(&clip));
+            .spawn(move || transcriber.decode_raw(&clip, &options));
         match handle {
             Ok(handle) => {
                 self.inflight = Some(Inflight {
@@ -905,6 +914,8 @@ mod tests {
     struct WordReader {
         garble_after: Option<usize>,
         seen: std::sync::Mutex<usize>,
+        /// The language each raw decode was asked for.
+        languages: std::sync::Mutex<Vec<Option<String>>>,
     }
 
     impl Transcriber for WordReader {
@@ -914,10 +925,22 @@ mod tests {
         fn loaded_model(&self) -> Option<&str> {
             Some("reader")
         }
-        fn transcribe(&self, samples: &[f32], _: &DecodeOptions) -> crate::error::Result<String> {
-            Ok(self.decode_raw(samples)?.text)
+        fn transcribe(
+            &self,
+            samples: &[f32],
+            options: &DecodeOptions,
+        ) -> crate::error::Result<String> {
+            Ok(self.decode_raw(samples, options)?.text)
         }
-        fn decode_raw(&self, samples: &[f32]) -> crate::error::Result<RawDecode> {
+        fn decode_raw(
+            &self,
+            samples: &[f32],
+            options: &DecodeOptions,
+        ) -> crate::error::Result<RawDecode> {
+            self.languages
+                .lock()
+                .unwrap()
+                .push(options.language.clone());
             let calls = {
                 let mut n = self.seen.lock().unwrap();
                 *n += 1;
@@ -959,6 +982,16 @@ mod tests {
     /// Record `audio` 250 ms at a time, as the coordinator polls a live
     /// session, and return what the segments committed.
     fn record(s: &mut LiveSession, audio: &[f32], t: &Arc<dyn Transcriber>) -> usize {
+        record_with(s, audio, t, &DecodeOptions::default())
+    }
+
+    /// [`record`] with the dictation's decode options.
+    fn record_with(
+        s: &mut LiveSession,
+        audio: &[f32],
+        t: &Arc<dyn Transcriber>,
+        options: &DecodeOptions,
+    ) -> usize {
         let mut started = 0;
         let mut captured = 0;
         while captured < audio.len() {
@@ -969,7 +1002,7 @@ mod tests {
                 continue;
             }
             let from = s.context_start();
-            if s.start_next(from, &audio[from..captured], t, &DecodeOptions::default()) {
+            if s.start_next(from, &audio[from..captured], t, options) {
                 started += 1;
             }
         }
@@ -989,6 +1022,7 @@ mod tests {
         let t: Arc<dyn Transcriber> = Arc::new(WordReader {
             garble_after: None,
             seen: Default::default(),
+            languages: Default::default(),
         });
         let mut s = LiveSession::new(LiveMode::Segments);
         let started = record(&mut s, &audio, &t);
@@ -999,7 +1033,8 @@ mod tests {
         // The tail, decoded with the segments' context, as at release.
         let window_start = window_start(0, seg.covered);
         let tail = crate::stitch::shifted(
-            t.decode_raw(&audio[window_start..]).unwrap(),
+            t.decode_raw(&audio[window_start..], &DecodeOptions::default())
+                .unwrap(),
             window_start as f32 / SAMPLE_RATE as f32,
         );
         let joined = crate::stitch::stitch(&seg.joined, &tail).unwrap();
@@ -1021,6 +1056,7 @@ mod tests {
         let t: Arc<dyn Transcriber> = Arc::new(WordReader {
             garble_after: Some(1),
             seen: Default::default(),
+            languages: Default::default(),
         });
         let mut s = LiveSession::new(LiveMode::Segments);
         let started = record(&mut s, &audio, &t);
@@ -1030,11 +1066,57 @@ mod tests {
     }
 
     #[test]
+    fn segments_and_the_tail_decode_in_the_dictation_language() {
+        let audio = spoken(80, 25);
+        let reader = Arc::new(WordReader {
+            garble_after: None,
+            seen: Default::default(),
+            languages: Default::default(),
+        });
+        let t: Arc<dyn Transcriber> = reader.clone();
+        let options = DecodeOptions {
+            language: Some("fr".into()),
+            initial_prompt: Some("Orttaai".into()),
+            ..DecodeOptions::default()
+        };
+        let mut s = LiveSession::new(LiveMode::Segments);
+        assert!(record_with(&mut s, &audio, &t, &options) >= 2);
+        let seg = s.finish_segments();
+        assert!(!seg.failed);
+        // The tail decoded at the last pause, as the coordinator starts it.
+        let from = window_start(0, seg.covered);
+        let pause = Pause {
+            end: audio.len(),
+            quiet: 0.0,
+        };
+        let early = EarlyDecode::start_raw(
+            seg.covered,
+            from,
+            audio[from..].to_vec(),
+            pause,
+            &t,
+            &options,
+        )
+        .unwrap();
+        assert!(matches!(
+            early.take_if_current(seg.covered, &audio),
+            Some(Early::Raw(_))
+        ));
+        let languages = reader.languages.lock().unwrap();
+        assert!(languages.len() >= 3, "{languages:?}");
+        assert!(
+            languages.iter().all(|l| l.as_deref() == Some("fr")),
+            "{languages:?}"
+        );
+    }
+
+    #[test]
     fn short_recordings_commit_no_segment() {
         let audio = spoken(20, 25);
         let t: Arc<dyn Transcriber> = Arc::new(WordReader {
             garble_after: None,
             seen: Default::default(),
+            languages: Default::default(),
         });
         let mut s = LiveSession::new(LiveMode::Segments);
         assert_eq!(record(&mut s, &audio, &t), 0);
@@ -1099,7 +1181,9 @@ mod tests {
                 .map(|s| s.unwrap() as f32 / 32768.0)
                 .collect();
             let started = std::time::Instant::now();
-            let whole = crate::stitch::normalized(&t.decode_raw(&audio).unwrap());
+            let whole = crate::stitch::normalized(
+                &t.decode_raw(&audio, &DecodeOptions::default()).unwrap(),
+            );
             let whole_time = started.elapsed();
             let mut s = LiveSession::new(LiveMode::Segments);
             let pieces = record(&mut s, &audio, &t);
@@ -1108,7 +1192,8 @@ mod tests {
             let started = std::time::Instant::now();
             let window_start = window_start(0, seg.covered);
             let tail = crate::stitch::shifted(
-                t.decode_raw(&audio[window_start..]).unwrap(),
+                t.decode_raw(&audio[window_start..], &DecodeOptions::default())
+                    .unwrap(),
                 window_start as f32 / SAMPLE_RATE as f32,
             );
             let joined = crate::stitch::stitch(&seg.joined, &tail).expect("the tail joins");
