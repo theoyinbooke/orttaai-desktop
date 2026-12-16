@@ -96,6 +96,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging", 
 # app capture) on Windows. Only compiled on Windows; the Linux host never builds it.
 windows = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
     "Win32_System_Com",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

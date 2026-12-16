@@ -15,10 +15,15 @@ use crate::llm::{
     catalog, classify_error, error_text, ChatOptions, GenerateRequest, LlmClient, LlmFailure,
 };
 use crate::settings::{LlmProvider, PolishEngine, Settings, StyleMode};
+use crate::text::lexicon;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+mod integrity;
+
+pub use integrity::KnownWord;
 
 // ============================================================================
 // Circuit breaker (Mac `LLMCircuitBreaker`)
@@ -144,41 +149,41 @@ pub mod polish_pro_v3 {
         format!("{BASE_INSTRUCTIONS}{EDIT_SUFFIX}")
     }
 
+    /// The `[Words:]` hints for `words`, which come most important first: up
+    /// to [`MAX_WORD_HINTS`] of them that fit [`MAX_WORD_HINT_CHARS`], each
+    /// once whatever its case. A word too long for the room left is passed
+    /// over rather than ending the list.
+    ///
+    /// What was picked is then put in alphabetical order. The hints sit in the
+    /// prompt ahead of the dictation, so the same words must always read the
+    /// same for the server to reuse what it already worked out, even after two
+    /// of them swap places by use.
     pub fn bounded_hints(words: &[String]) -> Vec<String> {
-        if words.is_empty() {
-            return Vec::new();
-        }
         let mut seen = HashSet::new();
-        let mut unique: Vec<String> = Vec::new();
+        let mut picked: Vec<(String, &str)> = Vec::new();
+        let mut room = MAX_WORD_HINT_CHARS;
         for raw in words {
-            let trimmed = raw.trim();
-            if trimmed.is_empty()
-                || trimmed.contains('[')
-                || trimmed.contains(']')
-                || trimmed.contains('\n')
-            {
-                continue;
-            }
-            if seen.insert(trimmed.to_lowercase()) {
-                unique.push(trimmed.to_string());
-            }
-        }
-        unique.sort_by(|a, b| {
-            a.to_lowercase()
-                .cmp(&b.to_lowercase())
-                .then_with(|| a.cmp(b))
-        });
-        let mut picked = Vec::new();
-        let mut chars = 0usize;
-        for term in unique {
-            let added = term.chars().count() + if picked.is_empty() { 0 } else { 2 };
-            if picked.len() >= MAX_WORD_HINTS || chars + added > MAX_WORD_HINT_CHARS {
+            if picked.len() == MAX_WORD_HINTS {
                 break;
             }
-            picked.push(term);
-            chars += added;
+            let term = raw.trim();
+            if term.is_empty() || term.contains(['[', ']', '\n', '\r']) {
+                continue;
+            }
+            let key = term.to_lowercase();
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let separator = if picked.is_empty() { 0 } else { 2 };
+            let needed = term.chars().count() + separator;
+            if needed > room {
+                continue;
+            }
+            room -= needed;
+            picked.push((key, term));
         }
-        picked
+        picked.sort();
+        picked.into_iter().map(|(_, term)| term.into()).collect()
     }
 
     pub fn polish_control_line(style: &str, word_hints: &[String]) -> String {
@@ -282,6 +287,21 @@ pub fn polish_paragraphs_with_hints(
     protected: &[String],
     hinted_words: &[String],
     deadline: Instant,
+    generate: impl FnMut(&str, Instant) -> crate::Result<Option<String>>,
+) -> ParagraphOutcome {
+    let options = CheckOptions {
+        protected,
+        hinted_words,
+        is_known_word: None,
+    };
+    polish_paragraphs_with_options(text, &options, deadline, generate)
+}
+
+/// Paragraph-by-paragraph polish, each answer held to [`check_with_options`].
+pub fn polish_paragraphs_with_options(
+    text: &str,
+    options: &CheckOptions<'_>,
+    deadline: Instant,
     mut generate: impl FnMut(&str, Instant) -> crate::Result<Option<String>>,
 ) -> ParagraphOutcome {
     const MINIMUM_WORDS: usize = 3;
@@ -305,12 +325,17 @@ pub fn polish_paragraphs_with_hints(
                 notes.push("out of time".to_string());
             }
             Ok(Some(answer)) => {
-                let own: Vec<String> = protected
+                let own: Vec<String> = options
+                    .protected
                     .iter()
-                    .filter(|w| !w.is_empty() && paragraph.contains(w.as_str()))
+                    .filter(|w| !w.is_empty() && contains_whole_phrase(paragraph, w))
                     .cloned()
                     .collect();
-                match check_with_hints(&answer, paragraph, &own, hinted_words) {
+                let options = CheckOptions {
+                    protected: &own,
+                    ..*options
+                };
+                match check_with_options(&answer, paragraph, &options) {
                     Verdict::Accepted(t) => {
                         pieces.push(t);
                         polished += 1;
@@ -348,6 +373,10 @@ pub enum Reason {
     LostBreaks,
     InventedWords(Vec<String>),
     ChangedYourWord(String),
+    /// An apostrophe where none can be ("I't", "we'nt", "don'").
+    BrokenContraction(String),
+    /// Something said is missing: a clause's content words, or one name.
+    LostWords(Vec<String>),
 }
 
 impl std::fmt::Display for Reason {
@@ -360,6 +389,8 @@ impl std::fmt::Display for Reason {
             Reason::LostBreaks => write!(f, "lost a list or line break"),
             Reason::InventedWords(w) => write!(f, "added {}", w.join(", ")),
             Reason::ChangedYourWord(w) => write!(f, "changed {w}, one of your words"),
+            Reason::BrokenContraction(w) => write!(f, "wrote {w}"),
+            Reason::LostWords(w) => write!(f, "left out {}", w.join(", ")),
         }
     }
 }
@@ -535,6 +566,149 @@ pub fn check_with_hints(
     protected: &[String],
     hinted_words: &[String],
 ) -> Verdict {
+    let options = CheckOptions {
+        protected,
+        hinted_words,
+        is_known_word: None,
+    };
+    check_with_options(candidate, input, &options)
+}
+
+/// What an answer is held to besides the dictation itself.
+#[derive(Clone, Copy, Default)]
+pub struct CheckOptions<'a> {
+    /// Dictionary words found in the dictation, which must come through as
+    /// written.
+    pub protected: &'a [String],
+    /// The `[Words:]` hints the model was given and may write.
+    pub hinted_words: &'a [String],
+    /// Tells whether a lowercase word is a real one, for dictation in a
+    /// language there is a word list for. With it, any word that was neither
+    /// said nor hinted must be real.
+    pub is_known_word: Option<KnownWord<'a>>,
+}
+
+/// Whether `haystack` contains `needle` at non-alphanumeric word boundaries.
+fn contains_whole_phrase(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(pos) = haystack[from..].find(needle) {
+        let start = from + pos;
+        let end = start + needle.len();
+        let left_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        let right_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        if left_ok && right_ok {
+            return true;
+        }
+        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+        from = start + step;
+    }
+    false
+}
+
+/// Whether `text` starts any sentence or line with `word` (at a word boundary).
+fn starts_sentence_with(text: &str, word: &str) -> bool {
+    if word.is_empty() {
+        return false;
+    }
+    let mut sentence_start = true;
+    let mut idx = 0;
+    let bytes = text.as_bytes();
+    while idx < bytes.len() {
+        let rest = &text[idx..];
+        let ch = rest.chars().next().unwrap();
+        if ch.is_whitespace() || matches!(ch, '"' | '\'' | '(' | '[' | '\u{201C}' | '\u{2018}') {
+            if ch == '\n' {
+                sentence_start = true;
+            }
+            idx += ch.len_utf8();
+            continue;
+        }
+        if sentence_start && rest.starts_with(word) {
+            let after = &rest[word.len()..];
+            if after
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+            {
+                return true;
+            }
+        }
+        // Advance past this token and update `sentence_start`.
+        let token_len = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+        let token = &rest[..token_len];
+        let core = token.trim_matches(|c: char| !c.is_alphanumeric());
+        let is_list_marker = core.is_empty() || core.chars().all(char::is_numeric);
+        sentence_start = if is_list_marker {
+            true
+        } else {
+            token.chars().last().is_some_and(|c| ".?!:".contains(c))
+        };
+        idx += token_len;
+    }
+    false
+}
+
+/// Lowercased words that appear at the start of a sentence or line in lowercase.
+fn sentence_start_lowercase_words(text: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut sentence_start = true;
+    for token in text.split([' ', '\n', '\t']).filter(|t| !t.is_empty()) {
+        let core: String = token
+            .chars()
+            .skip_while(|c| !c.is_alphabetic() && !c.is_numeric())
+            .collect();
+        let is_list_marker = core.is_empty() || core.chars().all(char::is_numeric);
+        if let Some(first) = core.chars().next() {
+            if first.is_lowercase() && sentence_start {
+                let letters: String = core.chars().take_while(|c| c.is_alphabetic()).collect();
+                if !letters.is_empty() {
+                    out.insert(letters);
+                }
+            }
+        }
+        sentence_start = if is_list_marker {
+            true
+        } else {
+            token.chars().last().is_some_and(|c| ".?!:".contains(c))
+        };
+    }
+    out
+}
+
+/// Whether `text` has the protected `word` as written. An all-lowercase word
+/// may be capitalized ONLY at the start of a sentence (never mid-sentence, so
+/// explicit lowercase dictionary rules like "Slack" → "slack" aren't undone).
+fn keeps_protected(text: &str, word: &str) -> bool {
+    if contains_whole_phrase(text, word) {
+        return true;
+    }
+    let mut letters = word.chars();
+    let Some(first) = letters.next() else {
+        return true;
+    };
+    if word.chars().any(char::is_uppercase) {
+        return false;
+    }
+    let title = format!("{}{}", first.to_uppercase(), letters.as_str());
+    starts_sentence_with(text, &title)
+}
+
+/// [`check`] with everything that can be known about the dictation.
+pub fn check_with_options(candidate: &str, input: &str, options: &CheckOptions<'_>) -> Verdict {
+    let CheckOptions {
+        protected,
+        hinted_words,
+        is_known_word,
+    } = *options;
     let output = cleaned(candidate, input);
     if output.is_empty() {
         return Verdict::Rejected(Reason::Empty);
@@ -559,12 +733,48 @@ pub fn check_with_hints(
             None => return Verdict::Rejected(Reason::LostNumber(n)),
         }
     }
-    if let Some(w) = protected.iter().find(|w| !output.contains(w.as_str())) {
+    if let Some(w) = protected.iter().find(|w| !keeps_protected(&output, w)) {
         return Verdict::Rejected(Reason::ChangedYourWord(w.clone()));
+    }
+    // Guard against a lowercase `[Words:]` hint downgrading a capitalized word
+    // ("Ask Claude" → "Ask claude"). Sentence-start capitals merged mid-sentence
+    // ("Next week. Arrow keys…" → "Next week, arrow keys…") remain allowed.
+    if !hinted_words.is_empty() && output != input {
+        let input_mid_caps: HashSet<String> = capitalised_words(input).into_iter().collect();
+        let input_parts: Vec<&str> = input
+            .split(|c: char| !c.is_alphabetic())
+            .filter(|p| !p.is_empty())
+            .collect();
+        let output_parts: Vec<&str> = output
+            .split(|c: char| !c.is_alphabetic())
+            .filter(|p| !p.is_empty())
+            .collect();
+        let out_start_lower = sentence_start_lowercase_words(&output);
+        for hint in hinted_words {
+            if hint.is_empty()
+                || hint.chars().any(char::is_uppercase)
+                || !output_parts.contains(&hint.as_str())
+                || input_parts.contains(&hint.as_str())
+            {
+                continue;
+            }
+            let downgraded_mid = input_mid_caps.contains(hint);
+            let downgraded_start = out_start_lower.contains(hint);
+            if downgraded_mid || downgraded_start {
+                if let Some(cap) = input_parts.iter().find(|p| {
+                    p.to_lowercase() == *hint && p.chars().next().is_some_and(char::is_uppercase)
+                }) {
+                    return Verdict::Rejected(Reason::ChangedYourWord((*cap).to_string()));
+                }
+            }
+        }
     }
     let said: HashSet<String> = words(input).into_iter().collect();
     let hinted: HashSet<String> = hinted_words.iter().flat_map(|w| words(w)).collect();
-    let allowed = |w: &str| ALLOWED_ADDITIONS.contains(&w);
+    let spoken = integrity::Said::new(input, hinted_words);
+    // "I'm" for "I am" adds nothing, whichever half wasn't said.
+    let contracted = integrity::contractions_of_said(&output, &spoken);
+    let allowed = |w: &str| ALLOWED_ADDITIONS.contains(&w) || contracted.contains(w);
     let names: Vec<String> = capitalised_words(&output)
         .into_iter()
         .filter(|w| !said.contains(w) && !hinted.contains(w) && !allowed(w))
@@ -585,6 +795,15 @@ pub fn check_with_hints(
         .collect();
     if added.len() > added_word_allowance(out_words.len()) {
         return Verdict::Rejected(Reason::InventedWords(added.into_iter().take(5).collect()));
+    }
+    if let Some(w) = integrity::broken_contraction(&output, &spoken) {
+        return Verdict::Rejected(Reason::BrokenContraction(w));
+    }
+    if let Some(w) = is_known_word.and_then(|k| integrity::unknown_word(&output, &spoken, k)) {
+        return Verdict::Rejected(Reason::InventedWords(vec![w]));
+    }
+    if let Some(lost) = integrity::lost_words(&output, &spoken, is_known_word) {
+        return Verdict::Rejected(Reason::LostWords(lost.into_iter().take(5).collect()));
     }
     Verdict::Accepted(output)
 }
@@ -829,8 +1048,12 @@ pub struct PolishOptions {
     pub timeout_ms: u64,
     pub max_chars: usize,
     pub style: StyleMode,
-    /// Dictionary words that must come through exactly as spelled.
+    /// Dictionary words that must come through exactly as spelled, most-used
+    /// first: the first ones that fit are Polish Pro v3's `[Words:]` hints.
     pub protected_words: Vec<String>,
+    /// Dictation is in English, so answers can be held to the English word
+    /// list. Not for "auto", which may be any language.
+    pub english: bool,
 }
 
 impl PolishOptions {
@@ -850,10 +1073,12 @@ impl PolishOptions {
             max_chars: s.polish_max_chars,
             style: s.style_mode,
             protected_words: Vec::new(),
+            english: crate::text::is_english(&s.effective_language()),
         }
     }
 
-    /// Add the user's dictionary targets (Mac `wordBoostTerms`).
+    /// Add the user's dictionary targets, most-used first (Mac
+    /// `wordBoostTerms`; see [`crate::memory::MemoryService::targets_by_use`]).
     pub fn with_protected_words(mut self, words: Vec<String>) -> Self {
         self.protected_words = words;
         self
@@ -880,10 +1105,12 @@ pub const POLISH_KEEP_ALIVE_SECS: u64 = 3_600;
 /// it's warmed again before the keep-alive above runs out.
 const WARM_FRESH_FOR: Duration = Duration::from_secs(50 * 60);
 
-/// When each polish model was last used or warmed, across pipeline rebuilds
-/// (the pipeline is rebuilt on every settings change).
-fn last_active() -> &'static Mutex<HashMap<String, Instant>> {
-    static LAST: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+/// Last warm-up or use recorded per single-slot backend+model: stores both
+/// when it ran and which prompt prefix signature (style + hints) currently
+/// occupies the server's KV slot, so switching Formal → Casual → Formal
+/// re-warms when the slot no longer holds Formal.
+fn last_active() -> &'static Mutex<HashMap<String, (Instant, String)>> {
+    static LAST: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
     LAST.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -919,8 +1146,18 @@ impl Polisher {
         &self.breaker
     }
 
-    /// Which model this polisher runs, for the last-used record.
-    fn warm_key(&self) -> String {
+    /// What dictations start with on Polish Pro v3: the style and the word
+    /// hints, both ahead of the dictated text in the prompt.
+    fn v3_prefix(&self) -> V3Prefix {
+        V3Prefix {
+            style: polish_pro_v3::style_for_mode(self.opts.style),
+            hints: polish_pro_v3::bounded_hints(&self.opts.protected_words),
+        }
+    }
+
+    /// Backend slot identity (`provider|model`) whose KV cache is overwritten
+    /// whenever the prompt prefix changes.
+    fn warm_slot(&self) -> String {
         let model = match self.opts.engine {
             PolishEngine::PolishProV3 => "polish-pro-v3",
             PolishEngine::S1Mini => "s1-mini",
@@ -929,55 +1166,90 @@ impl Polisher {
         format!("{:?}|{model}", self.opts.provider)
     }
 
+    /// Prompt prefix signature occupying `warm_slot`.
+    fn warm_key(&self) -> String {
+        match self.opts.engine {
+            PolishEngine::PolishProV3 => {
+                let V3Prefix { style, hints } = self.v3_prefix();
+                format!("polish-pro-v3|{style}|{}", hints.join(", "))
+            }
+            PolishEngine::S1Mini => "s1-mini".to_string(),
+            PolishEngine::LocalLlm => self.opts.model.trim().to_string(),
+        }
+    }
+
     fn mark_active(&self) {
         last_active()
             .lock()
             .unwrap()
-            .insert(self.warm_key(), Instant::now());
+            .insert(self.warm_slot(), (Instant::now(), self.warm_key()));
+    }
+
+    /// Synchronously warm the active polish model with its exact dictation
+    /// prompt prefix (used by Settings → "Warm Now").
+    pub fn warm_now(&self) -> Result<u64, String> {
+        let started = Instant::now();
+        let model = self.opts.model.trim().to_string();
+        let s1 = self.s1_model.lock().unwrap().clone();
+        let prefix = self.v3_prefix();
+        warm_model(self.client.as_ref(), self.opts.engine, &model, s1, &prefix)?;
+        self.mark_active();
+        Ok(started.elapsed().as_millis() as u64)
     }
 
     /// Load and run the polish model once in the background unless it was
-    /// used or warmed recently, so the first polish isn't the slow one. Called
-    /// when Polish is turned on or changed, at launch, and when a recording
-    /// starts (the model then loads while you talk).
+    /// used or warmed recently with the same prompt prefix, so the first polish
+    /// isn't the slow one. Called when Polish is turned on or changed, at
+    /// launch, and when a recording starts (the model then loads while you talk).
     pub fn warm_if_idle(&self) {
         if !self.opts.enabled || self.opts.style == StyleMode::Raw {
             return;
         }
-        let key = self.warm_key();
+        let slot = self.warm_slot();
+        let sig = self.warm_key();
         {
             let mut seen = last_active().lock().unwrap();
             if seen
-                .get(&key)
-                .is_some_and(|at| at.elapsed() < WARM_FRESH_FOR)
+                .get(&slot)
+                .is_some_and(|(at, prev)| *prev == sig && at.elapsed() < WARM_FRESH_FOR)
             {
                 return;
             }
             // Claimed now, so a second call doesn't start a second warm-up.
-            seen.insert(key.clone(), Instant::now());
+            seen.insert(slot.clone(), (Instant::now(), sig.clone()));
         }
         let client = self.client.clone();
         let engine = self.opts.engine;
         let model = self.opts.model.trim().to_string();
         let s1 = self.s1_model.lock().unwrap().clone();
+        let prefix = self.v3_prefix();
         let spawned = std::thread::Builder::new()
             .name("orttaai-polish-warm".into())
             .spawn(move || {
                 let started = Instant::now();
-                match warm_model(client.as_ref(), engine, &model, s1) {
+                match warm_model(client.as_ref(), engine, &model, s1, &prefix) {
                     Ok(()) => tracing::info!(
                         "polish model warmed in {} ms",
                         started.elapsed().as_millis()
                     ),
                     Err(why) => {
-                        // Not warm: let the next chance try again.
-                        last_active().lock().unwrap().remove(&key);
+                        // Not warm: clear only if nobody else superseded this slot.
+                        let mut seen = last_active().lock().unwrap();
+                        if seen.get(&slot).is_some_and(|(_, cur)| *cur == sig) {
+                            seen.remove(&slot);
+                        }
                         tracing::warn!("couldn't warm the polish model: {why}");
                     }
                 }
             });
         if spawned.is_err() {
-            last_active().lock().unwrap().remove(&self.warm_key());
+            let mut seen = last_active().lock().unwrap();
+            if seen
+                .get(&self.warm_slot())
+                .is_some_and(|(_, cur)| *cur == self.warm_key())
+            {
+                seen.remove(&self.warm_slot());
+            }
         }
     }
 
@@ -1054,7 +1326,10 @@ impl Polisher {
             ..ChatOptions::model(model)
         };
         let prompt = local_polish_prompt(input, app, self.opts.style);
-        match self.client.generate(&GenerateRequest::new(prompt), &opts) {
+        match self
+            .client
+            .generate(&GenerateRequest::new(prompt).whole(), &opts)
+        {
             Ok(raw) => match sanitize_polish_output(&raw, input) {
                 Some(clean) => {
                     self.breaker.record_success();
@@ -1081,49 +1356,49 @@ impl Polisher {
         let words = input.split_whitespace().count();
         let budget = s1_mini::time_budget_ms(words).max(self.opts.timeout_ms);
         let deadline = started + Duration::from_millis(budget);
-        let style = polish_pro_v3::style_for_mode(self.opts.style);
-        let bounded_hints = polish_pro_v3::bounded_hints(&self.opts.protected_words);
+        let V3Prefix { style, hints } = self.v3_prefix();
         let mut fatal: Option<LlmFailure> = None;
-        let outcome = polish_paragraphs_with_hints(
-            input,
-            &self.opts.protected_words,
-            &bounded_hints,
-            deadline,
-            |p, dl| {
-                if fatal.is_some() {
-                    return Ok(None);
-                }
-                let remaining = dl.saturating_duration_since(Instant::now()).as_millis() as u64;
-                if remaining == 0 {
-                    return Ok(None);
-                }
-                let opts = ChatOptions {
-                    temperature: Some(0.0),
-                    think: Some(false),
-                    max_tokens: Some(s1_mini::max_tokens(p)),
-                    timeout_ms: Some(remaining.max(50)),
-                    keep_alive_secs: Some(POLISH_KEEP_ALIVE_SECS),
-                    ..ChatOptions::model(model.clone())
-                };
-                match self.client.generate(
-                    &GenerateRequest::raw(
-                        polish_pro_v3::polish_prompt(p, style, &bounded_hints),
-                        polish_pro_v3::STOP,
-                    ),
-                    &opts,
-                ) {
-                    Ok(answer) => Ok(Some(answer)),
-                    Err(e) => match classify_error(&e) {
-                        LlmFailure::Timeout => Ok(None),
-                        kind @ (LlmFailure::Unreachable | LlmFailure::ModelMissing) => {
-                            fatal = Some(kind);
-                            Err(e)
-                        }
-                        _ => Err(e),
-                    },
-                }
-            },
-        );
+        let check = CheckOptions {
+            protected: &self.opts.protected_words,
+            hinted_words: &hints,
+            is_known_word: (self.opts.english && lexicon::is_available())
+                .then_some(&lexicon::is_known_spelling as KnownWord<'_>),
+        };
+        let outcome = polish_paragraphs_with_options(input, &check, deadline, |p, dl| {
+            if fatal.is_some() {
+                return Ok(None);
+            }
+            let remaining = dl.saturating_duration_since(Instant::now()).as_millis() as u64;
+            if remaining == 0 {
+                return Ok(None);
+            }
+            let opts = ChatOptions {
+                temperature: Some(0.0),
+                think: Some(false),
+                max_tokens: Some(s1_mini::max_tokens(p)),
+                timeout_ms: Some(remaining.max(50)),
+                keep_alive_secs: Some(POLISH_KEEP_ALIVE_SECS),
+                ..ChatOptions::model(model.clone())
+            };
+            match self.client.generate(
+                &GenerateRequest::raw(
+                    polish_pro_v3::polish_prompt(p, style, &hints),
+                    polish_pro_v3::STOP,
+                )
+                .whole(),
+                &opts,
+            ) {
+                Ok(answer) => Ok(Some(answer)),
+                Err(e) => match classify_error(&e) {
+                    LlmFailure::Timeout => Ok(None),
+                    kind @ (LlmFailure::Unreachable | LlmFailure::ModelMissing) => {
+                        fatal = Some(kind);
+                        Err(e)
+                    }
+                    _ => Err(e),
+                },
+            }
+        });
         if let Some(kind) = fatal {
             self.breaker.record_error(kind, Instant::now());
             if kind == LlmFailure::ModelMissing {
@@ -1199,7 +1474,7 @@ impl Polisher {
                 ..ChatOptions::model(model.clone())
             };
             match self.client.generate(
-                &GenerateRequest::raw(s1_mini::prompt(p), s1_mini::STOP),
+                &GenerateRequest::raw(s1_mini::prompt(p), s1_mini::STOP).whole(),
                 &opts,
             ) {
                 Ok(answer) => Ok(Some(answer)),
@@ -1270,18 +1545,36 @@ impl Polisher {
         let client = self.client.clone();
         let model = model.to_string();
         std::thread::spawn(move || {
-            let _ = warm_model(client.as_ref(), PolishEngine::LocalLlm, &model, None);
+            let _ = warm_model(
+                client.as_ref(),
+                PolishEngine::LocalLlm,
+                &model,
+                None,
+                &V3Prefix::default(),
+            );
         });
     }
 }
 
+/// The part of a Polish Pro v3 prompt every dictation shares: the system
+/// prompt and control line follow from these two.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct V3Prefix {
+    style: &'static str,
+    hints: Vec<String>,
+}
+
 /// Load `model` on the server and run it once on a short sentence. For
 /// S1-mini, `s1` is its installed name when known; otherwise it's looked up.
+/// Polish Pro v3 is asked exactly as a dictation will ask it (`prefix`), so
+/// the server already has everything before the dictated text worked out when
+/// the first one arrives.
 fn warm_model(
     client: &dyn LlmClient,
     engine: PolishEngine,
     model: &str,
     s1: Option<String>,
+    prefix: &V3Prefix,
 ) -> Result<(), String> {
     let (request, model) = match engine {
         PolishEngine::PolishProV3 => {
@@ -1300,7 +1593,7 @@ fn warm_model(
             };
             (
                 GenerateRequest::raw(
-                    polish_pro_v3::polish_prompt(WARM_SAMPLE, "semi-formal", &[]),
+                    polish_pro_v3::polish_prompt(WARM_SAMPLE, prefix.style, &prefix.hints),
                     polish_pro_v3::STOP,
                 ),
                 name,
@@ -1494,6 +1787,102 @@ mod tests {
     }
 
     #[test]
+    fn lowercase_protected_words_may_start_a_sentence() {
+        let protects = |output: &str, word: &str| {
+            matches!(
+                check(output, "we asked about it today", &[word.to_string()]),
+                Verdict::Accepted(_)
+            )
+        };
+        assert!(keeps_protected("Claude is down.", "claude"));
+        assert!(keeps_protected("Ask claude.", "claude"));
+        assert!(!keeps_protected("Ask clod.", "claude"));
+        // Capitals in the entry are its spelling, so they're held to.
+        assert!(!keeps_protected("Ios is out.", "iOS"));
+        assert!(!keeps_protected("Use Github.", "GitHub"));
+        assert!(!keeps_protected("Use NPM.", "npm"));
+        assert!(protects("We asked about it today.", "asked"));
+        assert!(!protects("We asked about it today.", "Asked"));
+    }
+
+    #[test]
+    fn contracting_what_was_said_adds_nothing() {
+        assert_eq!(
+            accepted(
+                "Dear Ms Ade, I'm writing because it's late and we haven't shipped.",
+                "dear ms ade i am writing because it is late and we have not shipped"
+            ),
+            "Dear Ms Ade, I'm writing because it's late and we haven't shipped."
+        );
+    }
+
+    #[test]
+    fn a_word_list_catches_single_invented_words() {
+        let is_known = |w: &str| lexicon::is_known_spelling(w);
+        let input = "we can finish the ceiling of the orbit room on friday";
+        let hints = ["Arhbit".to_string()];
+        let with_list = |output: &str| {
+            check_with_options(
+                output,
+                input,
+                &CheckOptions {
+                    hinted_words: &hints,
+                    is_known_word: Some(&is_known),
+                    ..CheckOptions::default()
+                },
+            )
+        };
+        let garbled = "We can finish the cirlining of the orbit room on Friday.";
+        assert_eq!(
+            with_list(garbled),
+            Verdict::Rejected(Reason::InventedWords(vec!["cirlining".into()]))
+        );
+        // Without one, a single slip is within the allowance, as before.
+        assert!(matches!(
+            check_with_hints(garbled, input, &[], &hints),
+            Verdict::Accepted(_)
+        ));
+        for fine in [
+            "We can finish the ceiling of the Arhbit room on Friday.",
+            "We can complete the ceiling of the orbit room on Friday.",
+        ] {
+            assert_eq!(with_list(fine), Verdict::Accepted(fine.into()));
+        }
+    }
+
+    #[test]
+    fn broken_contractions_and_lost_clauses_are_rejected() {
+        assert_eq!(
+            check("I't works on my machine.", "it works on my machine", &[]),
+            Verdict::Rejected(Reason::BrokenContraction("i't".into()))
+        );
+        assert_eq!(
+            check(
+                "Can you check whether the polish model is still dropping words at the start of a sentence?",
+                "based on this now and the testing you have done, can you check whether the polish \
+                 model is still dropping words at the start of a sentence",
+                &[]
+            ),
+            Verdict::Rejected(Reason::LostWords(vec!["based".into(), "testing".into()]))
+        );
+        assert_eq!(
+            accepted(
+                "We need to move the meeting to Wednesday at 3:30.",
+                "um we need to move the meeting from tuesday oh wait wednesday at 3:30"
+            ),
+            "We need to move the meeting to Wednesday at 3:30."
+        );
+        assert_eq!(
+            Reason::LostWords(vec!["based".into(), "testing".into()]).to_string(),
+            "left out based, testing"
+        );
+        assert_eq!(
+            Reason::BrokenContraction("i't".into()).to_string(),
+            "wrote i't"
+        );
+    }
+
+    #[test]
     fn paragraphs_polished_independently() {
         let text = "first para has words\n\nok\n\nsecond para has words";
         let out = polish_paragraphs(
@@ -1569,6 +1958,44 @@ mod tests {
             vec!["12/05/2026", "3:30", "4,200.50", "7", "$"]
         );
         assert_eq!(required_number_tokens("version 2."), vec!["2"]);
+    }
+
+    #[test]
+    fn word_hints_are_picked_by_priority_then_put_in_order() {
+        use polish_pro_v3::{bounded_hints, MAX_WORD_HINTS, MAX_WORD_HINT_CHARS};
+        let list = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+
+        // The most-used words are at the end of the alphabet; twenty others
+        // that come before them don't crowd them out.
+        let mut words = list(&["Zubair", "WhisperKit", "orttaai", "Orttaai", " Vercel "]);
+        words.extend((0..20).map(|i| format!("alpha{i:02}")));
+        let picked = bounded_hints(&words);
+        assert_eq!(picked.len(), MAX_WORD_HINTS);
+        for kept in ["Zubair", "WhisperKit", "orttaai", "Vercel"] {
+            assert!(picked.contains(&kept.to_string()), "{kept}: {picked:?}");
+        }
+        let mut in_order = picked.clone();
+        in_order.sort_by_key(|w| w.to_lowercase());
+        assert_eq!(picked, in_order);
+
+        // A word that doesn't fit is passed over, not the end of the list.
+        let long = "x".repeat(MAX_WORD_HINT_CHARS - 10);
+        let words = vec![
+            "Beta".to_string(),
+            "y".repeat(MAX_WORD_HINT_CHARS + 1),
+            long.clone(),
+            "Gamma".to_string(),
+            "Al".to_string(),
+        ];
+        assert_eq!(bounded_hints(&words), vec!["Al", "Beta", long.as_str()]);
+
+        // The same words in another order of use make the same prompt, and
+        // bounding twice changes nothing.
+        let ab = bounded_hints(&list(&["GitHub", "Arhbit", "macOS"]));
+        assert_eq!(ab, bounded_hints(&list(&["macOS", "GitHub", "Arhbit"])));
+        assert_eq!(ab, vec!["Arhbit", "GitHub", "macOS"]);
+        assert_eq!(bounded_hints(&picked), picked);
+        assert!(bounded_hints(&list(&["", " ", "a[b", "c]", "d\ne"])).is_empty());
     }
 
     #[test]
@@ -1851,7 +2278,7 @@ mod tests {
         assert_eq!(wait_for_calls(&mock, 1), 1);
         // Once the failure clears the claim, the next chance tries again.
         for _ in 0..200 {
-            if !last_active().lock().unwrap().contains_key(&p.warm_key()) {
+            if !last_active().lock().unwrap().contains_key(&p.warm_slot()) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -1889,6 +2316,115 @@ mod tests {
         assert!(msgs
             .iter()
             .any(|m| m.content.contains("<|im_start|>system")));
+    }
+
+    /// Everything before the dictated text in a Polish Pro v3 prompt.
+    fn v3_start(messages: &[crate::llm::ChatMessage]) -> String {
+        let prompt = &messages[0].content;
+        let control = prompt.find("[Task: polish]").expect("a polish prompt");
+        let line_end = prompt[control..].find('\n').unwrap();
+        prompt[..control + line_end].to_string()
+    }
+
+    fn v3_opts(style: StyleMode, words: &[&str]) -> PolishOptions {
+        PolishOptions {
+            style,
+            s1_model: Some("orttakey-polish-pro-v3-q4_k_m".into()),
+            ..opts(PolishEngine::PolishProV3)
+        }
+        .with_protected_words(words.iter().map(|w| w.to_string()).collect())
+    }
+
+    #[test]
+    fn polish_pro_v3_warms_the_prompt_the_first_dictation_uses() {
+        let mock = Arc::new(MockLlm::fixed("Please send the report on Friday."));
+        let words = ["Zwarmtest", "Arhbit"];
+        let p = Polisher::new(mock.clone(), v3_opts(StyleMode::Formal, &words));
+        p.warm_if_idle();
+        assert_eq!(wait_for_calls(&mock, 1), 1);
+        assert!(p.polish("please send the report on friday", None).polished);
+        {
+            let calls = mock.calls.lock().unwrap();
+            let warmed = v3_start(&calls[0].0);
+            assert_eq!(warmed, v3_start(&calls[1].0));
+            assert!(warmed.ends_with("[Words: Arhbit, Zwarmtest]"), "{warmed}");
+            assert!(warmed.contains("[Styling: formal]"));
+        }
+
+        // The same words in another order of use are the same prompt: still
+        // warm. Another style, or other words, isn't.
+        let reordered = v3_opts(StyleMode::Formal, &["Arhbit", "Zwarmtest"]);
+        Polisher::new(mock.clone(), reordered).warm_if_idle();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(mock.call_count(), 2);
+        Polisher::new(mock.clone(), v3_opts(StyleMode::Casual, &words)).warm_if_idle();
+        assert_eq!(wait_for_calls(&mock, 3), 3);
+        // Switching Formal -> Casual -> Formal must re-warm Formal because the
+        // single-slot KV cache was overwritten by Casual.
+        Polisher::new(mock.clone(), v3_opts(StyleMode::Formal, &words)).warm_if_idle();
+        assert_eq!(wait_for_calls(&mock, 4), 4);
+        Polisher::new(mock.clone(), v3_opts(StyleMode::Formal, &["Zwarmtest"])).warm_if_idle();
+        assert_eq!(wait_for_calls(&mock, 5), 5);
+    }
+
+    #[test]
+    fn protected_lowercase_words_only_capitalize_at_sentence_start_and_hints_preserve_capitals() {
+        let protected = vec!["slack".to_string()];
+        // Sentence-start capitalization is allowed.
+        assert!(matches!(
+            check("Slack is down today.", "slack is down today", &protected),
+            Verdict::Accepted(_)
+        ));
+        // Mid-sentence capitalization undoes an explicit lowercase rule and is rejected.
+        assert_eq!(
+            check("Open Slack today.", "open slack today", &protected),
+            Verdict::Rejected(Reason::ChangedYourWord("slack".into()))
+        );
+        // Lowercase `[Words:]` hint cannot downgrade an already-capitalized proper noun.
+        assert_eq!(
+            check_with_hints(
+                "Ask claude about this.",
+                "Ask Claude about this.",
+                &[],
+                &["claude".into()]
+            ),
+            Verdict::Rejected(Reason::ChangedYourWord("Claude".into()))
+        );
+        // Merging sentences may lowercase a word that was only capitalized at sentence start.
+        assert!(matches!(
+            check_with_hints(
+                "Next week, arrow keys work.",
+                "Next week. Arrow keys work.",
+                &[],
+                &["arrow".into()],
+            ),
+            Verdict::Accepted(_)
+        ));
+    }
+
+    #[test]
+    fn polish_pro_v3_holds_english_answers_to_the_word_list() {
+        let answer = "We finished the cirlining of the room on Friday.";
+        let said = "we finished the ceiling of the room on friday";
+        let polish = |language: &str| {
+            let s = Settings {
+                dictation_language: language.into(),
+                polish_enabled: true,
+                polish_engine: PolishEngine::PolishProV3,
+                ..Settings::default()
+            };
+            let options = PolishOptions {
+                s1_model: Some("orttakey-polish-pro-v3-q4_k_m".into()),
+                ..PolishOptions::from_settings(&s)
+            };
+            Polisher::new(Arc::new(MockLlm::fixed(answer)), options).polish(said, None)
+        };
+        let english = polish("en");
+        assert_eq!(english.text, said);
+        assert!(english.error.unwrap().contains("added cirlining"));
+        // Any other language, or one that isn't known, has no list to go by.
+        assert!(polish("auto").polished);
+        assert!(polish("nl").polished);
     }
 
     #[test]

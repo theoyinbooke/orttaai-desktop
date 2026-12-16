@@ -150,7 +150,7 @@ pub fn link_unlink(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub fn link_sync_now(app: AppHandle) -> Result<(), String> {
-    engine(&app)?.nudge();
+    engine(&app)?.sync_now();
     Ok(())
 }
 

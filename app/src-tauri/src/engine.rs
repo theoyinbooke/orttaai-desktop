@@ -1026,6 +1026,8 @@ impl Worker {
             Cmd::ReloadMemory => {
                 self.coord
                     .set_pipeline(pipeline::build_pipeline(&self.settings));
+                self.coord
+                    .set_rewriter(pipeline::build_rewriter(&self.settings));
                 self.coord.set_vocabulary(vocabulary_terms(&self.settings));
                 self.coord
                     .set_word_boost_terms(&word_boost_terms(&self.settings));

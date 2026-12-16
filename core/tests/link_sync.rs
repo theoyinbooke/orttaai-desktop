@@ -617,6 +617,328 @@ fn https_works_with_the_pinned_key_and_refuses_any_other() {
     );
 }
 
+/// Starts a real TLS mock Mac server handling `/link/v1/status`, `/sync/v1/push`
+/// and `/sync/v1/changes`, plus a UDP `ORTTAAI_PING_1` responder advertising its
+/// port. Returns `(https_port, udp_port, fingerprint, pushed_count, stop_flag)`.
+fn start_mock_mac(
+    initial_mac_dictation: Option<&'static str>,
+) -> (
+    u16,
+    u16,
+    String,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, UdpSocket};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["orttaai-link.local".into()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let der = cert.der().to_vec();
+    let fingerprint = key_fingerprint(ec_public_key(&der).unwrap());
+    let config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![rustls::pki_types::CertificateDer::from(der)],
+            rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+        )
+        .unwrap(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let https_port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let pushed = Arc::new(AtomicUsize::new(0));
+
+    let stop_http = Arc::clone(&stop);
+    let pushed_http = Arc::clone(&pushed);
+    std::thread::spawn(move || {
+        let mut cursor_served = false;
+        while !stop_http.load(Ordering::SeqCst) {
+            let Ok((tcp, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            tcp.set_nonblocking(false).ok();
+            tcp.set_read_timeout(Some(Duration::from_secs(2))).ok();
+            let conn = rustls::ServerConnection::new(Arc::clone(&config)).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            let mut buf = vec![0u8; 32 * 1024];
+            let Ok(n) = tls.read(&mut buf) else { continue };
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first_line = req.lines().next().unwrap_or("");
+            let body = if first_line.contains("/link/v1/status") {
+                format!(
+                    r#"{{"name":"Mac Studio","macDeviceID":"{MAC}","version":"1.25.1","protocol":1,"iCloud":{{"state":"syncing"}}}}"#
+                )
+            } else if first_line.contains("/sync/v1/push") {
+                let raw_body = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let parsed: serde_json::Value = serde_json::from_str(raw_body).unwrap_or_default();
+                let mut accepted = Vec::new();
+                if let Some(arr) = parsed["records"].as_array() {
+                    pushed_http.fetch_add(arr.len(), Ordering::SeqCst);
+                    for rec in arr {
+                        accepted.push(serde_json::json!({
+                            "recordName": rec["recordName"],
+                            "revision": rec["revision"],
+                        }));
+                    }
+                }
+                serde_json::json!({ "accepted": accepted, "newer": [], "rejected": [] }).to_string()
+            } else if first_line.contains("/sync/v1/changes") {
+                if !cursor_served {
+                    cursor_served = true;
+                    if let Some(text) = initial_mac_dictation {
+                        let env = mac_dictation("mac-rediscover-1", text, 10);
+                        let rec = LinkRecord::from(&env);
+                        serde_json::json!({ "records": [rec], "cursor": "1", "more": false })
+                            .to_string()
+                    } else {
+                        r#"{"records":[],"cursor":"1","more":false}"#.to_string()
+                    }
+                } else {
+                    // Simulate a long-poll pause when wait=25 is asked.
+                    if first_line.contains("wait=25") {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    r#"{"records":[],"cursor":"1","more":false}"#.to_string()
+                }
+            } else {
+                r#"{}"#.to_string()
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tls.write_all(reply.as_bytes());
+            let _ = tls.flush();
+        }
+    });
+
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.set_nonblocking(true).unwrap();
+    let udp_port = udp.local_addr().unwrap().port();
+    let fp_udp = fingerprint.clone();
+    let stop_udp = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        let reply = format!(
+            r#"{{"id":"{MAC}","name":"Mac Studio","fp":"{fp_udp}","hosts":["127.0.0.1"],"port":{https_port},"linking":false}}"#
+        );
+        let mut buf = [0u8; 256];
+        while !stop_udp.load(Ordering::SeqCst) {
+            match udp.recv_from(&mut buf) {
+                Ok((n, src)) if &buf[..n] == b"ORTTAAI_PING_1" => {
+                    let _ = udp.send_to(reply.as_bytes(), src);
+                }
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    });
+
+    (https_port, udp_port, fingerprint, pushed, stop)
+}
+
+#[test]
+fn link_engine_recovers_automatically_when_mac_changes_port() {
+    use orttaai_core::sync::LinkEngine;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let (new_port, udp_port, fingerprint, pushed, stop) =
+        start_mock_mac(Some("Synced after port change"));
+    // Pick a closed port to simulate the Mac shifting from 47821 -> 47822.
+    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stale_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+
+    let dir =
+        std::env::temp_dir().join(format!("orttaai-link-port-recover-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("history.db");
+    let store = Store::open(&path).unwrap();
+    let mac = LinkedMac {
+        mac_device_id: MAC.into(),
+        name: "Mac Studio".into(),
+        fingerprint,
+        token: "tok".into(),
+        hosts: vec!["127.0.0.1".into()],
+        port: stale_port,
+        tailscale_name: None,
+        last_host: Some("127.0.0.1".into()),
+    };
+    store.sync_link(&mac, &device()).unwrap();
+    store
+        .insert_transcription(&TranscriptionRecord::new(
+            "Queued while Mac moved port",
+            Some("claude".into()),
+            1500,
+            1_790_000_200,
+        ))
+        .unwrap();
+
+    let engine =
+        LinkEngine::start_with_discovery(path.clone(), device(), udp_port, false, |_| {}, |_| {});
+    let started = Instant::now();
+    loop {
+        let status = engine.status();
+        let saved = Store::open(&path)
+            .unwrap()
+            .sync_linked_mac()
+            .unwrap()
+            .unwrap();
+        let texts: Vec<String> = Store::open(&path)
+            .unwrap()
+            .recent(10)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.text)
+            .collect();
+        if saved.port == new_port
+            && pushed.load(Ordering::SeqCst) > 0
+            && texts.iter().any(|t| t == "Synced after port change")
+            && status.state == "idle"
+        {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "engine failed to rediscover updated Mac port: status={status:?}, saved_port={}, pushed={}, texts={texts:?}",
+            saved.port,
+            pushed.load(Ordering::SeqCst)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    engine.stop();
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sync_now_wakes_receive_loop_out_of_backoff_with_empty_outbox() {
+    use orttaai_core::sync::LinkEngine;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    // Start with a dead port AND dead UDP port so the engine enters offline backoff.
+    let closed_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stale_port = closed_tcp.local_addr().unwrap().port();
+    drop(closed_tcp);
+
+    let (new_port, udp_port, fingerprint, _pushed, stop) =
+        start_mock_mac(Some("Pulled via Sync Now"));
+    // Hold the UDP port unavailable? Instead start a second phase: first link with
+    // a closed port on a separate UDP port so it definitely enters offline, then
+    // point sync_now at the live responder by updating the DB/responder?
+    // Even simpler: bind udp_port AFTER offline is observed — so use a dedicated
+    // test: start engine with stale_port and an unreachable IP first, wait for
+    // state == "offline" (in 5s backoff!), then swap linked Mac's host to 127.0.0.1
+    // (still stale_port!) and call sync_now() with EMPTY outbox!
+    let dir = std::env::temp_dir().join(format!("orttaai-link-syncnow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("history.db");
+    let store = Store::open(&path).unwrap();
+    let mac = LinkedMac {
+        mac_device_id: MAC.into(),
+        name: "Mac Studio".into(),
+        fingerprint: fingerprint.clone(),
+        token: "tok".into(),
+        hosts: vec!["127.0.0.1".into()],
+        port: stale_port,
+        tailscale_name: None,
+        last_host: Some("127.0.0.1".into()),
+    };
+    store.sync_link(&mac, &device()).unwrap();
+    // Acknowledge all initial records so the local outbox is EMPTY.
+    ack_all(&store);
+    assert!(outgoing(&store).is_empty());
+
+    // Start engine with a dead UDP port (0 won't match responder) first? We can't
+    // change udp_discovery_port after start, so bind a closed UDP port? No: test
+    // directly with a paused UDP responder gate!
+    let udp_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gated_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    gated_udp.set_nonblocking(true).unwrap();
+    let gated_udp_port = gated_udp.local_addr().unwrap().port();
+    let udp_enabled_bg = std::sync::Arc::clone(&udp_enabled);
+    let stop_bg = std::sync::Arc::clone(&stop);
+    std::thread::spawn(move || {
+        let reply = format!(
+            r#"{{"id":"{MAC}","name":"Mac Studio","fp":"{fingerprint}","hosts":["127.0.0.1"],"port":{new_port},"linking":false}}"#
+        );
+        let mut buf = [0u8; 256];
+        while !stop_bg.load(Ordering::SeqCst) {
+            match gated_udp.recv_from(&mut buf) {
+                Ok((n, src))
+                    if udp_enabled_bg.load(Ordering::SeqCst) && &buf[..n] == b"ORTTAAI_PING_1" =>
+                {
+                    let _ = gated_udp.send_to(reply.as_bytes(), src);
+                }
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    });
+    let _ = udp_port;
+
+    let engine = LinkEngine::start_with_discovery(
+        path.clone(),
+        device(),
+        gated_udp_port,
+        false,
+        |_| {},
+        |_| {},
+    );
+    // Wait until the engine enters offline backoff (5 s sleep).
+    let wait_offline = Instant::now();
+    while engine.status().state != "offline" {
+        assert!(
+            wait_offline.elapsed() < Duration::from_secs(8),
+            "expected engine to go offline first: {:?}",
+            engine.status()
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    // Now the Mac is reachable via UDP discovery again — click Sync Now!
+    udp_enabled.store(true, Ordering::SeqCst);
+    let clicked = Instant::now();
+    engine.sync_now();
+    loop {
+        let status = engine.status();
+        let texts: Vec<String> = Store::open(&path)
+            .unwrap()
+            .recent(10)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.text)
+            .collect();
+        if status.state == "idle" && texts.iter().any(|t| t == "Pulled via Sync Now") {
+            break;
+        }
+        assert!(
+            clicked.elapsed() < Duration::from_secs(3),
+            "sync_now should wake receive_loop immediately instead of waiting out backoff/long-poll: status={status:?}, texts={texts:?}"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    engine.stop();
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---- Against the real Mac service ----------------------------------------------------
 //
 // `swift run LinkTestServer` (orttaai repo, LocalPackages/OrttaaiLink) prints

@@ -227,13 +227,37 @@ impl LinkClient {
         let place = format!("{host}:{port}");
         let unreachable =
             |e: &dyn std::fmt::Display| ClientError::Unreachable(place.clone(), e.to_string());
-        let address = (host, port)
+        let mut addresses: Vec<std::net::SocketAddr> = (host, port)
             .to_socket_addrs()
             .map_err(|e| unreachable(&e))?
-            .next()
-            .ok_or_else(|| unreachable(&"no address"))?;
-        let tcp = TcpStream::connect_timeout(&address, Duration::from_secs(4))
-            .map_err(|e| unreachable(&e))?;
+            .collect();
+        if addresses.is_empty() {
+            return Err(unreachable(&"no address"));
+        }
+        // Prefer IPv4 over IPv6: on Windows `.local` resolution frequently
+        // returns an unreachable link-local IPv6 address before the Mac's IPv4.
+        addresses.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+        let per_addr = if addresses.len() == 1 {
+            Duration::from_secs(4)
+        } else {
+            Duration::from_millis(2500)
+        };
+        let mut tcp = None;
+        let mut last_err = None;
+        for addr in &addresses {
+            match TcpStream::connect_timeout(addr, per_addr) {
+                Ok(stream) => {
+                    tcp = Some(stream);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let tcp = tcp.ok_or_else(|| {
+            last_err
+                .map(|e| unreachable(&e))
+                .unwrap_or_else(|| unreachable(&"no address"))
+        })?;
         tcp.set_read_timeout(Some(timeout)).ok();
         tcp.set_write_timeout(Some(Duration::from_secs(15))).ok();
         tcp.set_nodelay(true).ok();

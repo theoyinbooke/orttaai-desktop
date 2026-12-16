@@ -226,6 +226,10 @@ pub struct GenerateRequest {
     pub raw: bool,
     /// Extra stop sequences.
     pub stop: Vec<String>,
+    /// An answer that ran into `max_tokens` is an error, not an answer: it
+    /// replaces text the user has, so half of one would lose the rest.
+    #[serde(default)]
+    pub whole_answer: bool,
 }
 
 impl GenerateRequest {
@@ -240,8 +244,23 @@ impl GenerateRequest {
             prompt: prompt.into(),
             raw: true,
             stop: stop.iter().map(|s| s.to_string()).collect(),
+            whole_answer: false,
         }
     }
+    /// Only take an answer the model finished (see
+    /// [`GenerateRequest::whole_answer`]).
+    pub fn whole(self) -> Self {
+        Self {
+            whole_answer: true,
+            ..self
+        }
+    }
+}
+
+/// The model ran into `max_tokens` before it finished.
+#[cfg(feature = "ollama")]
+pub(crate) fn cut_short() -> CoreError {
+    CoreError::Llm("The answer was too long and was cut short.".into())
 }
 
 /// Download progress for [`LlmClient::pull_model`].

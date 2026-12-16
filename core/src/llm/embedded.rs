@@ -13,9 +13,11 @@
 //!   cleanly on exit and before an update installs. It never outlives the app
 //!   for long: on Windows it sits in a kill-on-close Job Object; everywhere its
 //!   pid is recorded so the next launch stops one a crash left running.
-//! - A GPU start that fails or is too slow (or a GPU server that crashes soon
-//!   after starting) is remembered in the polish folder, and later starts use
-//!   the CPU straight away.
+//! - A GPU start that fails or is too slow where the CPU then works (or a GPU
+//!   server that crashes soon after starting) is remembered in the polish
+//!   folder, and later starts use the CPU straight away.
+//! - On a GPU, llama-server drafts ahead by copying from the prompt
+//!   ([`Attempt::GpuDrafting`]): polish repeats most of what was dictated.
 
 use super::catalog;
 use super::{
@@ -23,9 +25,10 @@ use super::{
     LlmModel, PullProgress,
 };
 use crate::error::{CoreError, Result};
+use std::io::Read;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -322,12 +325,19 @@ fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<()> {
 // ============================================================================
 
 /// GPU layers offloaded on the first start (all of them).
-const GPU_LAYERS: i32 = 99;
+const GPU_LAYERS: &str = "99";
 /// How long llama-server may take to answer `/health` after it's spawned.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 /// A GPU server that dies this soon after it became ready (or before it ever
 /// answered a request) counts as a GPU failure.
 const GPU_CRASH_WINDOW: Duration = Duration::from_secs(120);
+/// Drafting ahead (llama.cpp's `ngram-simple`): where the last
+/// `DRAFT_AFTER` tokens came up before, the `DRAFT_TOKENS` that followed them
+/// are proposed and checked in one go. Measured on 149 dictations and 54
+/// edits on Metal with b13171: polish took 39 ms instead of 57 (median), edits
+/// 45 instead of 53. Longer drafts (16 and up) were slower than none.
+const DRAFT_AFTER: &str = "2";
+const DRAFT_TOKENS: &str = "6";
 /// In the polish folder: the llama-server this app started (its pid, binary
 /// and the app's pid), so a later launch can stop one that a crash, a kill or
 /// a forced exit left running.
@@ -341,8 +351,7 @@ struct Server {
     child: Child,
     port: u16,
     model_path: PathBuf,
-    /// GPU layers it was started with (`0`: CPU only).
-    ngl: i32,
+    on_gpu: bool,
     ready_at: Instant,
     /// It has answered a request.
     served: bool,
@@ -468,27 +477,12 @@ fn free_loopback_port() -> Result<u16> {
     Ok(listener.local_addr()?.port())
 }
 
-fn spawn_llama(bin: &Path, model: &Path, port: u16, ngl: i32) -> Result<Child> {
-    let threads = crate::cpu::speech_threads().clamp(2, 6);
+/// `bin`, ready to run quietly from its own folder (where its libraries are).
+fn server_command(bin: &Path) -> Command {
     let mut cmd = Command::new(bin);
-    cmd.args([
-        "-m",
-        &model.to_string_lossy(),
-        "--host",
-        "127.0.0.1",
-        "--port",
-        &port.to_string(),
-        "-c",
-        "2048",
-        "-ngl",
-        &ngl.to_string(),
-        "-t",
-        &threads.to_string(),
-        "--no-webui",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     if let Some(dir) = bin.parent() {
         cmd.current_dir(dir);
     }
@@ -498,17 +492,205 @@ fn spawn_llama(bin: &Path, model: &Path, port: u16, ngl: i32) -> Result<Child> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.spawn()
-        .map_err(|e| CoreError::Llm(format!("Couldn't start built-in Polish engine: {e}")))
+    cmd
 }
 
-/// GPU layers to try, in order: the GPU, then the CPU; only the CPU once the
-/// GPU has failed with this runtime.
-fn gpu_layers_to_try(polish: &Path) -> &'static [i32] {
-    if gpu_failed(polish) {
-        &[0]
+/// A way to start llama-server, best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    /// On the GPU, drafting ahead from the prompt (see [`DRAFT_TOKENS`]).
+    /// Checking a few drafted tokens costs a GPU about as much as writing one;
+    /// a CPU pays for each, so it was slower there and isn't used.
+    GpuDrafting,
+    /// On the GPU, for a llama-server that doesn't know how to draft.
+    GpuPlain,
+    /// On the CPU alone. With a GPU merely given no layers, llama.cpp still
+    /// sends it the larger multiplications.
+    CpuOnly,
+    /// On the CPU, for a llama-server that can't be told to leave the GPU be.
+    CpuPlain,
+}
+
+/// How a start failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    /// The process never ran.
+    NotStarted,
+    /// It ended before it was ready: it can't do what was asked of it, or
+    /// doesn't know an option.
+    ExitedEarly,
+    TimedOut,
+}
+
+impl Attempt {
+    fn first(gpu: Gpu) -> Self {
+        match gpu {
+            Gpu::Found => Self::GpuDrafting,
+            Gpu::Unknown => Self::GpuPlain,
+            Gpu::None | Gpu::Stuck => Self::CpuOnly,
+        }
+    }
+
+    fn on_gpu(self) -> bool {
+        matches!(self, Self::GpuDrafting | Self::GpuPlain)
+    }
+
+    /// What to try after this failed, if anything can still work.
+    fn next(self, failure: Failure) -> Option<Self> {
+        match (self, failure) {
+            (_, Failure::NotStarted) => None,
+            (Self::GpuDrafting, Failure::ExitedEarly) => Some(Self::GpuPlain),
+            (Self::GpuDrafting, Failure::TimedOut) | (Self::GpuPlain, _) => Some(Self::CpuOnly),
+            (Self::CpuOnly, Failure::ExitedEarly) => Some(Self::CpuPlain),
+            (Self::CpuOnly, Failure::TimedOut) | (Self::CpuPlain, _) => None,
+        }
+    }
+
+    /// Whether this failure may be the GPU's doing, rather than an option an
+    /// older llama-server doesn't have.
+    fn blames_gpu(self, failure: Failure) -> bool {
+        match self {
+            Self::GpuDrafting => failure == Failure::TimedOut,
+            Self::GpuPlain => failure != Failure::NotStarted,
+            Self::CpuOnly | Self::CpuPlain => false,
+        }
+    }
+
+    /// Threads for the work left on the CPU. Once the model is on the GPU more
+    /// of them don't help, and speech recognition may want them.
+    fn threads(self) -> i32 {
+        let most = if self.on_gpu() { 4 } else { 8 };
+        crate::cpu::speech_threads().clamp(2, most)
+    }
+}
+
+/// llama-server's arguments. One slot: requests come one at a time, and all of
+/// them then find the prompt the last one left worked out.
+fn server_args(attempt: Attempt, model: &Path, port: u16) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-m",
+        &model.to_string_lossy(),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port.to_string(),
+        "-c",
+        "2048",
+        "-np",
+        "1",
+        "-t",
+        &attempt.threads().to_string(),
+        "--no-webui",
+        "-ngl",
+        if attempt.on_gpu() { GPU_LAYERS } else { "0" },
+    ]
+    .map(String::from)
+    .into();
+    let more: &[&str] = match attempt {
+        Attempt::GpuDrafting => &[
+            "--spec-type",
+            "ngram-simple",
+            "--spec-ngram-simple-size-n",
+            DRAFT_AFTER,
+            "--spec-ngram-simple-size-m",
+            DRAFT_TOKENS,
+            "--spec-ngram-simple-min-hits",
+            "1",
+        ],
+        Attempt::CpuOnly => &["--device", "none"],
+        Attempt::GpuPlain | Attempt::CpuPlain => &[],
+    };
+    args.extend(more.iter().map(|arg| arg.to_string()));
+    args
+}
+
+/// Whether llama-server has a GPU to run on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gpu {
+    Found,
+    None,
+    /// It couldn't say (an older llama-server, or a driver in trouble).
+    Unknown,
+    /// It was still looking after [`STARTUP_TIMEOUT`], so it wouldn't have
+    /// started on the GPU in time either.
+    Stuck,
+}
+
+/// Ask `bin` which devices it can use. The official Linux build has no GPU
+/// support, and a computer may have no usable GPU: both then start on the CPU
+/// as it should be used, rather than as a GPU that isn't there.
+fn find_gpu(
+    bin: &Path,
+    pid_file: &Path,
+    epoch: u64,
+    deadline: Instant,
+) -> std::result::Result<Gpu, Launch> {
+    let spawned = server_command(bin)
+        .arg("--list-devices")
+        .stdout(Stdio::piped())
+        .spawn();
+    let Ok(mut child) = spawned else {
+        return Ok(Gpu::Unknown);
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(output) = child.stdout.take() {
+        // Drain stdout concurrently with a hard byte cap so a verbose
+        // `--list-devices` never fills the OS pipe buffer and deadlocks `wait`.
+        let _ = std::thread::Builder::new()
+            .name("orttaai-llama-devices".into())
+            .spawn(move || {
+                const MAX_OUTPUT_BYTES: u64 = 64 * 1024;
+                let mut listed = String::new();
+                let ok = output
+                    .take(MAX_OUTPUT_BYTES)
+                    .read_to_string(&mut listed)
+                    .is_ok();
+                let _ = tx.send(ok.then_some(listed));
+            });
     } else {
-        &[GPU_LAYERS, 0]
+        let _ = tx.send(None);
+    }
+    park(child, bin, pid_file, epoch)?;
+    let status = loop {
+        if let Some(status) = parked_exit(pid_file, epoch)? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            stop_parked(pid_file, epoch)?;
+            return Ok(Gpu::Stuck);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_millis(250));
+    let listed = rx.recv_timeout(remaining).ok().flatten();
+    Ok(match (status.success(), listed) {
+        (true, Some(text)) => gpu_in(&text),
+        _ => Gpu::Unknown,
+    })
+}
+
+/// Read `--list-devices`: a line per device, "Vulkan0: NVIDIA … (12288 MiB,
+/// 11000 MiB free)". One without memory of its own ("BLAS: Accelerate (0 MiB,
+/// 0 MiB free)") runs on the CPU.
+fn gpu_in(listed: &str) -> Gpu {
+    let mut lines = listed
+        .lines()
+        .skip_while(|line| !line.trim_start().starts_with("Available devices"));
+    if lines.next().is_none() {
+        return Gpu::Unknown;
+    }
+    let has_memory = |line: &str| {
+        line.rsplit_once('(')
+            .and_then(|(_, memory)| memory.split_once(" MiB"))
+            .and_then(|(total, _)| total.trim().parse::<u64>().ok())
+            .is_some_and(|mib| mib > 0)
+    };
+    if lines.any(has_memory) {
+        Gpu::Found
+    } else {
+        Gpu::None
     }
 }
 
@@ -540,7 +722,7 @@ fn crashed_on_gpu(served: bool, since_ready: Duration) -> bool {
 /// that died soon after it started marks the GPU as failed.
 fn retire(mut srv: Server) {
     let polish = polish_dir().ok();
-    if srv.ngl > 0 && !srv.is_alive() && crashed_on_gpu(srv.served, srv.ready_at.elapsed()) {
+    if srv.on_gpu && !srv.is_alive() && crashed_on_gpu(srv.served, srv.ready_at.elapsed()) {
         if let Some(dir) = &polish {
             mark_gpu_failed(dir, "llama-server exited soon after starting on the GPU");
         }
@@ -580,7 +762,7 @@ fn note_failed(port: u16) {
 enum Launch {
     /// [`shutdown`] stopped it.
     Stopped,
-    Failed(String),
+    Failed(Failure, String),
 }
 
 /// Resets the slot when a start ends without a server (failure, stop, or a
@@ -605,36 +787,83 @@ impl Drop for StartGuard {
     }
 }
 
-/// Spawn llama-server with `ngl` GPU layers and wait for `/health`. The child
-/// is parked in the slot (so [`shutdown`] can stop it) and the lock is only
-/// taken for moments, never across the wait. On success the server is
-/// installed as ready.
+/// Put a child this start spawned in the slot, so [`shutdown`] can stop it, and
+/// record its pid.
+fn park(child: Child, bin: &Path, pid_file: &Path, epoch: u64) -> std::result::Result<(), Launch> {
+    // Windows: dies with the app however the app ends.
+    #[cfg(windows)]
+    job::adopt(&child);
+    let mut st = lock_state();
+    if st.epoch != epoch {
+        drop(st);
+        stop_child(child);
+        return Err(Launch::Stopped);
+    }
+    write_pid_file(pid_file, child.id(), bin);
+    st.slot = Slot::Starting(Some(child));
+    drop(st);
+    // `shutdown` may be waiting for the child to be parked.
+    state().1.notify_all();
+    Ok(())
+}
+
+/// How the parked child ended; `None` while it runs.
+fn parked_exit(pid_file: &Path, epoch: u64) -> std::result::Result<Option<ExitStatus>, Launch> {
+    let mut st = lock_state();
+    if st.epoch != epoch {
+        return Err(Launch::Stopped);
+    }
+    let Slot::Starting(Some(child)) = &mut st.slot else {
+        return Ok(None);
+    };
+    let Ok(Some(status)) = child.try_wait() else {
+        return Ok(None);
+    };
+    remove_pid_file(pid_file, child.id());
+    st.slot = Slot::Starting(None);
+    Ok(Some(status))
+}
+
+/// Stop the parked child.
+fn stop_parked(pid_file: &Path, epoch: u64) -> std::result::Result<(), Launch> {
+    let mut st = lock_state();
+    if st.epoch != epoch {
+        return Err(Launch::Stopped);
+    }
+    if let Slot::Starting(Some(child)) = std::mem::replace(&mut st.slot, Slot::Starting(None)) {
+        remove_pid_file(pid_file, child.id());
+        stop_child(child);
+    }
+    Ok(())
+}
+
+/// Spawn llama-server as `attempt` says and wait for `/health`. The child is
+/// parked in the slot and the lock is only taken for moments, never across the
+/// wait. On success the server is installed as ready.
 fn launch(
     bin: &Path,
     model: &Path,
     pid_file: &Path,
-    ngl: i32,
+    attempt: Attempt,
     epoch: u64,
+    deadline: Instant,
 ) -> std::result::Result<u16, Launch> {
-    let failed = |e: CoreError| Launch::Failed(super::error_text(&e));
-    let port = free_loopback_port().map_err(failed)?;
-    let child = spawn_llama(bin, model, port, ngl).map_err(failed)?;
-    // Windows: dies with the app however the app ends.
-    #[cfg(windows)]
-    job::adopt(&child);
-    let pid = child.id();
-    {
-        let mut st = lock_state();
-        if st.epoch != epoch {
-            drop(st);
-            stop_child(child);
-            return Err(Launch::Stopped);
-        }
-        write_pid_file(pid_file, pid, bin);
-        st.slot = Slot::Starting(Some(child));
+    if Instant::now() >= deadline {
+        return Err(Launch::Failed(
+            Failure::TimedOut,
+            "Built-in Polish engine timed out before starting".into(),
+        ));
     }
-    // `shutdown` may be waiting for the child to be parked.
-    state().1.notify_all();
+    let port = free_loopback_port()
+        .map_err(|e| Launch::Failed(Failure::NotStarted, super::error_text(&e)))?;
+    let child = server_command(bin)
+        .args(server_args(attempt, model, port))
+        .spawn()
+        .map_err(|e| {
+            let reason = format!("Couldn't start built-in Polish engine: {e}");
+            Launch::Failed(Failure::NotStarted, reason)
+        })?;
+    park(child, bin, pid_file, epoch)?;
 
     let agent = ureq::Agent::new_with_config(
         ureq::config::Config::builder()
@@ -643,25 +872,27 @@ fn launch(
             .build(),
     );
     let url = format!("http://127.0.0.1:{port}/health");
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
     loop {
-        {
-            let mut st = lock_state();
-            if st.epoch != epoch {
-                return Err(Launch::Stopped);
-            }
-            if let Slot::Starting(Some(child)) = &mut st.slot {
-                if let Ok(Some(status)) = child.try_wait() {
-                    st.slot = Slot::Starting(None);
-                    remove_pid_file(pid_file, pid);
-                    return Err(Launch::Failed(format!(
-                        "Built-in Polish engine exited early ({status})"
-                    )));
-                }
-            }
+        if let Some(status) = parked_exit(pid_file, epoch)? {
+            return Err(Launch::Failed(
+                Failure::ExitedEarly,
+                format!("Built-in Polish engine exited early ({status})"),
+            ));
         }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            stop_parked(pid_file, epoch)?;
+            return Err(Launch::Failed(
+                Failure::TimedOut,
+                "Built-in Polish engine timed out while loading model".into(),
+            ));
+        }
+        let probe_timeout = left.min(Duration::from_millis(500));
         let healthy = agent
             .get(&url)
+            .config()
+            .timeout_global(Some(probe_timeout))
+            .build()
             .call()
             .is_ok_and(|resp| resp.status().as_u16() == 200);
         if healthy {
@@ -676,28 +907,22 @@ fn launch(
                 child,
                 port,
                 model_path: model.to_path_buf(),
-                ngl,
+                on_gpu: attempt.on_gpu(),
                 ready_at: Instant::now(),
                 served: false,
             });
             return Ok(port);
         }
         if Instant::now() >= deadline {
-            let mut st = lock_state();
-            if st.epoch != epoch {
-                return Err(Launch::Stopped);
-            }
-            if let Slot::Starting(Some(child)) =
-                std::mem::replace(&mut st.slot, Slot::Starting(None))
-            {
-                stop_child(child);
-            }
-            remove_pid_file(pid_file, pid);
+            stop_parked(pid_file, epoch)?;
             return Err(Launch::Failed(
+                Failure::TimedOut,
                 "Built-in Polish engine timed out while loading model".into(),
             ));
         }
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(
+            Duration::from_millis(40).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
 }
 
@@ -706,10 +931,14 @@ fn launch(
 /// than starting a second. A start that fails is reported as
 /// [`CoreError::LlmUnavailable`], so polish falls back at once and its circuit
 /// breaker backs off instead of retrying the start on every dictation.
+#[cfg(test)]
 fn ensure_running(wait: Duration) -> Result<u16> {
+    ensure_running_until(Instant::now() + wait)
+}
+
+fn ensure_running_until(deadline: Instant) -> Result<u16> {
     let model = model_path()
         .map_err(|e| CoreError::LlmUnavailable(format!("Built-in Polish engine: {e}")))?;
-    let deadline = Instant::now() + wait;
     let mut st = lock_state();
     let epoch = loop {
         enum Next {
@@ -776,35 +1005,155 @@ fn ensure_running(wait: Duration) -> Result<u16> {
         ));
     };
 
-    // Try full GPU offload first (Vulkan on Windows / Metal on macOS); if the
-    // driver fails or is too slow to start, remember that and use the CPU
-    // (-ngl 0) from then on.
-    let mut last_err = String::from("Built-in Polish engine failed to start");
-    for &ngl in gpu_layers_to_try(&polish) {
-        match launch(&bin, &model, &pid_file, ngl, epoch) {
+    // Full GPU offload when there is a GPU (Vulkan on Windows / Metal on
+    // macOS), otherwise the CPU. If the GPU fails or is too slow to start and
+    // the CPU then works, remember that and go straight to the CPU next time.
+    let stopped =
+        || CoreError::LlmUnavailable("Built-in Polish engine was stopped while starting.".into());
+    let gpu = if gpu_failed(&polish) {
+        Gpu::None
+    } else {
+        let probe_deadline = deadline.min(Instant::now() + STARTUP_TIMEOUT);
+        find_gpu(&bin, &pid_file, epoch, probe_deadline).map_err(|_| stopped())?
+    };
+    let mut attempt = Attempt::first(gpu);
+    let mut gpu_problem = (gpu == Gpu::Stuck).then(|| String::from("timed out looking for a GPU"));
+    let last_err = loop {
+        if Instant::now() >= deadline {
+            break "Built-in Polish engine timed out while starting".into();
+        }
+        let attempt_deadline = deadline.min(Instant::now() + STARTUP_TIMEOUT);
+        match launch(&bin, &model, &pid_file, attempt, epoch, attempt_deadline) {
             Ok(port) => {
-                tracing::info!("Built-in Polish engine ready on 127.0.0.1:{port} (ngl={ngl})");
+                tracing::info!("Built-in Polish engine ready on 127.0.0.1:{port} ({attempt:?})");
+                if let Some(reason) = gpu_problem.filter(|_| !attempt.on_gpu()) {
+                    mark_gpu_failed(&polish, &reason);
+                }
                 drop(guard);
                 return Ok(port);
             }
-            Err(Launch::Stopped) => {
-                return Err(CoreError::LlmUnavailable(
-                    "Built-in Polish engine was stopped while starting.".into(),
-                ));
-            }
-            Err(Launch::Failed(e)) => {
-                tracing::warn!("Built-in Polish engine failed with ngl={ngl}: {e}");
-                if ngl > 0 {
-                    mark_gpu_failed(&polish, &e);
+            Err(Launch::Stopped) => return Err(stopped()),
+            Err(Launch::Failed(failure, reason)) => {
+                tracing::warn!("Built-in Polish engine failed to start ({attempt:?}): {reason}");
+                let next = attempt.next(failure);
+                if attempt.blames_gpu(failure) {
+                    gpu_problem = Some(reason.clone());
                 }
-                last_err = e;
+                match next {
+                    Some(next) => attempt = next,
+                    None => break reason,
+                }
             }
         }
-    }
+    };
     drop(guard);
     Err(CoreError::LlmUnavailable(format!(
         "Built-in Polish engine couldn't start: {last_err}"
     )))
+}
+
+// ---- Requests --------------------------------------------------------------
+
+/// One connection to llama-server, kept open between requests.
+#[cfg(feature = "ollama")]
+fn agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(ureq::Agent::new_with_defaults)
+}
+
+/// POST `body` to the server on `port` and read its JSON answer.
+///
+/// llama-server closes a connection it hasn't heard from for five seconds. A
+/// request sent in that very moment fails without an answer, though the server
+/// is fine, so it's sent once more on a connection of its own.
+#[cfg(feature = "ollama")]
+fn post(
+    port: u16,
+    path: &str,
+    body: &serde_json::Value,
+    timeout: Duration,
+) -> std::result::Result<serde_json::Value, ureq::Error> {
+    let url = format!("http://127.0.0.1:{port}{path}");
+    let deadline = Instant::now() + timeout;
+    let send = |agent: &ureq::Agent, left: Duration| {
+        let request = agent.post(&url).config().timeout_global(Some(left)).build();
+        request.send_json(body)?.body_mut().read_json()
+    };
+    match send(agent(), timeout) {
+        Err(e) if is_dropped_connection(&e) => {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(e);
+            }
+            send(&ureq::Agent::new_with_defaults(), left)
+        }
+        answer => answer,
+    }
+}
+
+#[cfg(feature = "ollama")]
+fn is_dropped_connection(e: &ureq::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(e, ureq::Error::Io(io) if matches!(
+        io.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::NotConnected
+            | ErrorKind::UnexpectedEof
+    ))
+}
+
+/// [`post`] to the built-in server, started first if it isn't running.
+/// One absolute deadline governs startup, waiting and the HTTP request.
+#[cfg(feature = "ollama")]
+fn ask(path: &str, body: &serde_json::Value, timeout: Duration) -> Result<serde_json::Value> {
+    let deadline = Instant::now() + timeout;
+    let port = ensure_running_until(deadline)?;
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(CoreError::Llm(
+            "Built-in Polish request failed: timed out".into(),
+        ));
+    }
+    match post(port, path, body, left) {
+        Ok(json) => {
+            note_served(port);
+            Ok(json)
+        }
+        Err(e) => {
+            note_failed(port);
+            Err(CoreError::Llm(format!(
+                "Built-in Polish request failed: {e}"
+            )))
+        }
+    }
+}
+
+/// Whether a `/completion` response stopped at `n_predict` (supports both
+/// current `stop_type: "limit"` and legacy `stopped_limit: true` servers).
+#[cfg(any(test, feature = "ollama"))]
+fn completion_truncated(json: &serde_json::Value) -> bool {
+    json["stop_type"] == "limit" || json["stopped_limit"].as_bool() == Some(true)
+}
+
+/// A `/completion` request: always the likeliest token, in the one slot, where
+/// the start it shares with the last prompt is already worked out.
+#[cfg(feature = "ollama")]
+fn completion_body(req: &GenerateRequest, opts: &ChatOptions) -> serde_json::Value {
+    serde_json::json!({
+        "prompt": req.prompt,
+        "n_predict": opts.max_tokens.unwrap_or(256),
+        "temperature": opts.temperature.unwrap_or(0.0),
+        "top_k": 1,
+        "top_p": 1.0,
+        "repeat_penalty": 1.0,
+        "stop": req.stop,
+        "id_slot": 0,
+        "cache_prompt": true,
+        "add_special": false,
+        "parse_special": true,
+    })
 }
 
 // ---- Stale servers from an earlier session ---------------------------------
@@ -1121,32 +1470,10 @@ impl LlmClient for EmbeddedLlamaClient {
     #[cfg(feature = "ollama")]
     fn generate(&self, req: &GenerateRequest, opts: &ChatOptions) -> Result<String> {
         let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(8_000));
-        let port = ensure_running(timeout)?;
-        let agent = ureq::Agent::new_with_config(
-            ureq::config::Config::builder()
-                .timeout_global(Some(timeout))
-                .build(),
-        );
-        let url = format!("http://127.0.0.1:{port}/completion");
-        let body = serde_json::json!({
-            "prompt": req.prompt,
-            "n_predict": opts.max_tokens.unwrap_or(256),
-            "temperature": opts.temperature.unwrap_or(0.0),
-            "top_k": 1,
-            "stop": req.stop,
-            "cache_prompt": true,
-            "add_special": false,
-            "parse_special": true,
-        });
-        let mut resp = agent.post(&url).send_json(body).map_err(|e| {
-            note_failed(port);
-            CoreError::Llm(format!("Built-in Polish request failed: {e}"))
-        })?;
-        let json: serde_json::Value = resp
-            .body_mut()
-            .read_json()
-            .map_err(|e| CoreError::Llm(format!("Built-in Polish response invalid: {e}")))?;
-        note_served(port);
+        let json = ask("/completion", &completion_body(req, opts), timeout)?;
+        if req.whole_answer && completion_truncated(&json) {
+            return Err(super::cut_short());
+        }
         Ok(json["content"].as_str().unwrap_or_default().to_string())
     }
 
@@ -1163,13 +1490,6 @@ impl LlmClient for EmbeddedLlamaClient {
         mut on_delta: Option<&mut dyn FnMut(ChatDelta)>,
     ) -> Result<ChatReply> {
         let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(15_000));
-        let port = ensure_running(timeout)?;
-        let agent = ureq::Agent::new_with_config(
-            ureq::config::Config::builder()
-                .timeout_global(Some(timeout))
-                .build(),
-        );
-        let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
         let body = serde_json::json!({
             "model": POLISH_V3_MODEL_NAME,
             "messages": messages,
@@ -1177,15 +1497,7 @@ impl LlmClient for EmbeddedLlamaClient {
             "max_tokens": opts.max_tokens.unwrap_or(256),
             "stream": false,
         });
-        let mut resp = agent.post(&url).send_json(body).map_err(|e| {
-            note_failed(port);
-            CoreError::Llm(format!("Built-in Polish chat failed: {e}"))
-        })?;
-        let json: serde_json::Value = resp
-            .body_mut()
-            .read_json()
-            .map_err(|e| CoreError::Llm(format!("Built-in Polish chat response invalid: {e}")))?;
-        note_served(port);
+        let json = ask("/v1/chat/completions", &body, timeout)?;
         let content = json["choices"][0]["message"]["content"]
             .as_str()
             .unwrap_or_default()
@@ -1237,6 +1549,18 @@ mod tests {
     #[test]
     fn model_name_matches_catalog_v3_detector() {
         assert!(catalog::is_polish_pro_v3_model(POLISH_V3_MODEL_NAME));
+        assert!(completion_truncated(
+            &serde_json::json!({ "stop_type": "limit" })
+        ));
+        assert!(completion_truncated(
+            &serde_json::json!({ "stopped_limit": true })
+        ));
+        assert!(!completion_truncated(
+            &serde_json::json!({ "stop_type": "eos", "stopped_limit": false })
+        ));
+        assert!(!completion_truncated(
+            &serde_json::json!({ "stop_type": "word" })
+        ));
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -1254,14 +1578,247 @@ mod tests {
     fn a_gpu_failure_is_remembered_for_this_runtime_only() {
         let dir = temp_dir("gpu");
         assert!(!gpu_failed(&dir));
-        assert_eq!(gpu_layers_to_try(&dir), &[GPU_LAYERS, 0]);
         mark_gpu_failed(&dir, "Built-in Polish engine timed out while loading model");
         assert!(gpu_failed(&dir));
-        assert_eq!(gpu_layers_to_try(&dir), &[0]);
         // Another llama.cpp release tries the GPU again.
         std::fs::write(dir.join(GPU_FAILED_FILE), "b1\nold driver\n").unwrap();
         assert!(!gpu_failed(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_start_falls_back_to_one_that_can_work() {
+        use Attempt::*;
+        use Failure::*;
+        /// The attempts made, and whether the GPU is to blame, when each ends
+        /// as `fails` says (`None`: it works).
+        fn run(gpu: Gpu, fails: impl Fn(Attempt) -> Option<Failure>) -> (Vec<Attempt>, bool) {
+            let mut tried = vec![Attempt::first(gpu)];
+            let mut gpu_to_blame = false;
+            loop {
+                let attempt = *tried.last().unwrap();
+                let Some(failure) = fails(attempt) else {
+                    return (tried, gpu_to_blame && !attempt.on_gpu());
+                };
+                gpu_to_blame |= attempt.blames_gpu(failure);
+                match attempt.next(failure) {
+                    Some(next) => tried.push(next),
+                    None => return (tried, false),
+                }
+            }
+        }
+
+        assert_eq!(run(Gpu::Found, |_| None), (vec![GpuDrafting], false));
+        assert_eq!(run(Gpu::None, |_| None), (vec![CpuOnly], false));
+        assert_eq!(run(Gpu::Stuck, |_| None), (vec![CpuOnly], false));
+        // An older llama-server that can't draft keeps the GPU.
+        assert_eq!(
+            run(Gpu::Found, |a| (a == GpuDrafting).then_some(ExitedEarly)),
+            (vec![GpuDrafting, GpuPlain], false)
+        );
+        // One so old that it can't list devices either.
+        assert_eq!(run(Gpu::Unknown, |_| None), (vec![GpuPlain], false));
+        assert_eq!(
+            run(Gpu::Unknown, |a| (a != CpuPlain).then_some(ExitedEarly)),
+            (vec![GpuPlain, CpuOnly, CpuPlain], true)
+        );
+        // A GPU that doesn't work is remembered once the CPU does...
+        assert_eq!(
+            run(Gpu::Found, |a| a.on_gpu().then_some(ExitedEarly)),
+            (vec![GpuDrafting, GpuPlain, CpuOnly], true)
+        );
+        assert_eq!(
+            run(Gpu::Found, |a| a.on_gpu().then_some(TimedOut)),
+            (vec![GpuDrafting, CpuOnly], true)
+        );
+        // ...but not when nothing works: then it isn't the GPU (a damaged
+        // model, say). Nor is a binary that won't run at all.
+        assert_eq!(
+            run(Gpu::Found, |_| Some(ExitedEarly)),
+            (vec![GpuDrafting, GpuPlain, CpuOnly, CpuPlain], false)
+        );
+        assert_eq!(
+            run(Gpu::Found, |_| Some(NotStarted)),
+            (vec![GpuDrafting], false)
+        );
+    }
+
+    #[test]
+    fn llama_server_is_started_for_the_device_it_runs_on() {
+        let args = |attempt: Attempt| server_args(attempt, Path::new("/m.gguf"), 4242).join(" ");
+        for attempt in [
+            Attempt::GpuDrafting,
+            Attempt::GpuPlain,
+            Attempt::CpuOnly,
+            Attempt::CpuPlain,
+        ] {
+            let args = args(attempt);
+            assert!(args.starts_with("-m /m.gguf --host 127.0.0.1 --port 4242 "));
+            assert!(args.contains(" -np 1 "), "{args}");
+            assert_eq!(args.contains("-ngl 99"), attempt.on_gpu(), "{args}");
+            assert_eq!(args.contains("-ngl 0"), !attempt.on_gpu(), "{args}");
+            assert_eq!(
+                args.contains("--spec-type ngram-simple"),
+                attempt == Attempt::GpuDrafting,
+                "{args}"
+            );
+            assert_eq!(
+                args.contains("--device none"),
+                attempt == Attempt::CpuOnly,
+                "{args}"
+            );
+            assert!((2..=8).contains(&attempt.threads()));
+        }
+    }
+
+    #[test]
+    fn gpus_are_told_from_the_device_list() {
+        for (listed, gpu) in [
+            (
+                "Available devices:\n  Vulkan0: Intel(R) Arc(TM) Graphics (16210 MiB, 15000 MiB free)\n",
+                Gpu::Found,
+            ),
+            (
+                "Available devices:\r\n  Vulkan0: NVIDIA GeForce RTX 3060 (12288 MiB, 11000 MiB free)\r\n",
+                Gpu::Found,
+            ),
+            (
+                "Available devices:\n  BLAS: Accelerate (0 MiB, 0 MiB free)\n  MTL0: Apple M5 Max (110100 MiB, 110100 MiB free)\n",
+                Gpu::Found,
+            ),
+            (
+                "Available devices:\n  BLAS: Accelerate (0 MiB, 0 MiB free)\n",
+                Gpu::None,
+            ),
+            ("Available devices:\n", Gpu::None),
+            ("load_backend: loaded CPU backend\nAvailable devices:\n", Gpu::None),
+            ("", Gpu::Unknown),
+            ("error: invalid argument: --list-devices\n", Gpu::Unknown),
+        ] {
+            assert_eq!(gpu_in(listed), gpu, "{listed}");
+        }
+    }
+
+    #[cfg(feature = "ollama")]
+    #[test]
+    fn completions_are_greedy_and_reuse_the_prompt() {
+        let req = GenerateRequest::raw("<|im_start|>x", &["<|im_end|>"]);
+        let opts = ChatOptions {
+            max_tokens: Some(54),
+            ..ChatOptions::model("m")
+        };
+        let body = completion_body(&req, &opts);
+        for (key, value) in [
+            ("id_slot", serde_json::json!(0)),
+            ("cache_prompt", serde_json::json!(true)),
+            ("temperature", serde_json::json!(0.0)),
+            ("top_k", serde_json::json!(1)),
+            ("top_p", serde_json::json!(1.0)),
+            ("repeat_penalty", serde_json::json!(1.0)),
+            ("n_predict", serde_json::json!(54)),
+            ("stop", serde_json::json!(["<|im_end|>"])),
+        ] {
+            assert_eq!(body[key], value, "{key}");
+        }
+    }
+
+    /// Answers each connection's requests as `answers` says: `true` answers,
+    /// `false` hangs up without a word. Returns the port and how many
+    /// connections were made.
+    #[cfg(feature = "ollama")]
+    fn flaky_server(
+        answers: Vec<Vec<bool>>,
+    ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = connections.clone();
+        std::thread::spawn(move || {
+            for (stream, answers) in listener.incoming().zip(answers) {
+                let Ok(mut stream) = stream else { return };
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                for answer in answers {
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                        let line = line.to_ascii_lowercase();
+                        if let Some(n) = line.strip_prefix("content-length:") {
+                            length = n.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    let _ = reader.read_exact(&mut body);
+                    if !answer {
+                        break;
+                    }
+                    let json = r#"{"content":"ok"}"#;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}",
+                        json.len()
+                    );
+                }
+            }
+        });
+        (port, connections)
+    }
+
+    #[cfg(feature = "ollama")]
+    #[test]
+    fn requests_share_a_connection_and_outlive_a_dropped_one() {
+        use std::sync::atomic::Ordering;
+        let body = serde_json::json!({"prompt": "x"});
+        let ask = |port| post(port, "/completion", &body, Duration::from_secs(5));
+
+        let (port, connections) = flaky_server(vec![vec![true, true, true]]);
+        for _ in 0..3 {
+            assert_eq!(ask(port).unwrap()["content"], "ok");
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+        // The server hangs up on the second request: it's asked again, once,
+        // on a new connection.
+        let (port, connections) = flaky_server(vec![vec![true, false], vec![true]]);
+        assert_eq!(ask(port).unwrap()["content"], "ok");
+        assert_eq!(ask(port).unwrap()["content"], "ok");
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+
+        // One that always hangs up is an error, not a loop.
+        let (port, connections) = flaky_server(vec![vec![false], vec![false], vec![true]]);
+        assert!(ask(port).is_err());
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(feature = "ollama")]
+    #[test]
+    fn a_request_over_time_reads_as_a_timeout() {
+        // Accepts, and never answers.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let started = Instant::now();
+        let e = post(
+            port,
+            "/completion",
+            &serde_json::json!({}),
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let e = CoreError::Llm(format!("Built-in Polish request failed: {e}"));
+        assert_eq!(
+            crate::llm::classify_error(&e),
+            crate::llm::LlmFailure::Timeout,
+            "{e}"
+        );
     }
 
     #[test]
@@ -1470,6 +2027,74 @@ mod tests {
         }
         assert!(matches!(lock_state().slot, Slot::Idle));
         assert!(!pid_file.exists());
+    }
+
+    /// Live check that a llama-server which doesn't know the newer options still
+    /// starts on the GPU, without the GPU being written off. Same setup as
+    /// [`embedded_lifecycle_live`]; run it by itself (it points
+    /// `ORTTAAI_LLAMA_SERVER` at a stand-in that refuses those options).
+    #[cfg(unix)]
+    #[test]
+    #[ignore]
+    fn embedded_older_server_live() {
+        use std::os::unix::fs::PermissionsExt;
+        std::env::var("ORTTAAI_DATA_DIR").expect("ORTTAAI_DATA_DIR");
+        std::env::var("ORTTAAI_POLISH_V3_GGUF").expect("ORTTAAI_POLISH_V3_GGUF");
+        let real = std::env::var("ORTTAAI_LLAMA_SERVER").expect("ORTTAAI_LLAMA_SERVER");
+        let dir = temp_dir("older");
+        let polish = polish_dir().unwrap();
+        let host_has_gpu = Command::new(&real)
+            .arg("--list-devices")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .is_some_and(|o| gpu_in(&String::from_utf8_lossy(&o.stdout)) == Gpu::Found);
+        for (refused, expected) in [
+            ("--none", "draft"),
+            ("--spec-type", "plain"),
+            ("--spec-type|--list-devices|--device", "plain"),
+        ] {
+            let stand_in = dir.join(server_exe_name());
+            let log = dir.join("args");
+            let _ = std::fs::remove_file(&log);
+            std::fs::write(
+                &stand_in,
+                format!(
+                    "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in {refused}) exit 1;; esac; done\n\
+                     echo \"$@\" >> '{}'\nexec '{real}' \"$@\"\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&stand_in, mode).unwrap();
+            std::env::set_var("ORTTAAI_LLAMA_SERVER", &stand_in);
+
+            let started = Instant::now();
+            ensure_running(Duration::from_secs(60)).expect("started");
+            let on_gpu = matches!(&lock_state().slot, Slot::Ready(srv) if srv.on_gpu);
+            let pid = read_pid_file(&polish.join(PID_FILE)).expect("pid file").pid;
+            shutdown();
+            let args = std::fs::read_to_string(&log).unwrap();
+            let last = args.lines().last().unwrap();
+            println!(
+                "refusing {refused}: ready in {:?} with {last}",
+                started.elapsed()
+            );
+            let expect_gpu = host_has_gpu || refused.contains("--list-devices");
+            assert_eq!(on_gpu, expect_gpu);
+            if expect_gpu {
+                assert!(last.contains("-ngl 99"));
+            }
+            assert_eq!(
+                last.contains("--spec-type"),
+                host_has_gpu && expected == "draft"
+            );
+            assert!(!gpu_failed(&polish));
+            assert!(!process_alive(pid));
+        }
+        std::env::set_var("ORTTAAI_LLAMA_SERVER", real);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Live end-to-end test using real `llama-server` + `orttakey-polish-pro-v3` GGUF.

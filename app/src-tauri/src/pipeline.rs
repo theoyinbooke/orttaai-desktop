@@ -94,7 +94,7 @@ pub fn build_pipeline(settings: &Settings) -> Box<dyn TranscriptPipeline> {
     // is on (Settings › Text says so); otherwise dictation reads as Clean.
     let polisher = settings.polish_enabled.then(|| {
         let opts = PolishOptions::from_settings(settings);
-        let protected = processor.vocabulary_terms();
+        let protected = processor.dictionary_targets();
         let client = if settings.polish_engine == orttaai_core::settings::PolishEngine::PolishProV3
         {
             polish_pro_v3_client(settings)
@@ -165,7 +165,7 @@ pub fn build_rewriter(settings: &Settings) -> Option<Box<dyn EditRewriter>> {
     };
     let model = match v3_model {
         Some(v3) => {
-            word_hints = processor(settings).vocabulary_terms();
+            word_hints = processor(settings).dictionary_targets();
             v3
         }
         None => edit_model(settings)?,

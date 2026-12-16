@@ -12,13 +12,17 @@
 //!  - near-miss: same first letter and a small, vowel-only spelling drift
 //!    (Postgar SQL → PostgreSQL, see [`FuzzyMatcher::near_miss`]).
 //!
+//! Where a target and the text differ only in capitals, the target's own
+//! capitals win (Github → GitHub), but a target written all in lowercase never
+//! takes the capital off a word that starts with one.
+//!
 //! A window that is only a regular inflection of the target, or the other way
 //! round (websockets / WebSocket), is never touched. A single word that is a
 //! valid English word is never touched, a multi-word window of real words
 //! matches only as an exact compound, and windows with stopwords are skipped
 //! unless the target itself contains that word.
 
-use super::chars::{is_blank, skeleton};
+use super::chars::{is_blank, is_title_form, skeleton};
 use super::lexicon;
 use std::collections::{HashMap, HashSet};
 
@@ -212,6 +216,11 @@ impl FuzzyMatcher {
             let stems: HashSet<String> = lexicon::stems(&spelling).into_iter().collect();
 
             for target in targets {
+                // "Claude" for a dictionary's "claude" is that word at the
+                // start of a sentence or as a name: its capital is kept.
+                if is_title_form(&window_text, &target.text) {
+                    continue;
+                }
                 if stems.contains(&target.spelling) || target.stems.contains(&spelling) {
                     continue;
                 }
@@ -566,6 +575,28 @@ mod tests {
             corrected("look at ChatGPT, you know", &["ChatGpt"]),
             "look at ChatGPT, you know"
         );
+        assert_eq!(
+            corrected(
+                "Github, Websocket and Orttaai",
+                &["GitHub", "WebSocket", "Orttaai"]
+            ),
+            "GitHub, WebSocket and Orttaai"
+        );
+    }
+
+    #[test]
+    fn a_lowercase_target_never_takes_a_capital_away() {
+        let targets = &["claude", "supabase", "voice note"];
+        for text in [
+            "Claude wrote it.",
+            "I asked Claude about Supabase.",
+            "A Voice Note arrived.",
+            "Voice note saved.",
+        ] {
+            assert_eq!(corrected(text, targets), text);
+        }
+        // Its spelling still applies.
+        assert_eq!(corrected("ask supa base", targets), "ask supabase");
         assert_eq!(
             corrected("open Websocket now", &["WebSocket"]),
             "open WebSocket now"

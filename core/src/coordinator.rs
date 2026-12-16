@@ -989,6 +989,7 @@ impl DictationCoordinator {
             Ok(()) => {
                 let now = self.clock.now();
                 let peek = self.start_selection_peek(kind, app.as_deref());
+                let has_peek = peek.is_some();
                 self.session = Some(Session {
                     started: now,
                     app,
@@ -1009,9 +1010,14 @@ impl DictationCoordinator {
                 if let Some(v) = self.voice.as_mut() {
                     v.reset();
                 }
-                // The paste's password-field check is slow on Electron apps
-                // the first time they're asked; ask while the speaker talks.
-                self.injection.prepare();
+                // Prefetch the clipboard snapshot and (when selection peek
+                // isn't already querying UI Automation on the same window)
+                // prime the password-field check while the speaker talks.
+                if has_peek {
+                    self.injection.prepare_clipboard_only();
+                } else {
+                    self.injection.prepare();
+                }
                 self.state = RecordingState::Recording;
                 tracing::debug!("recording started ({kind:?})");
                 // A model idle long enough to be unloaded loads while you talk.
@@ -1558,39 +1564,37 @@ impl DictationCoordinator {
             self.state = RecordingState::Idle;
             return out;
         }
-        if self.injection.secure_blocked() {
-            tracing::info!("injection blocked: focused field is (or may be) a password field");
-            out.result = InjectionResult::BlockedSecureField;
-            out.injection_method = Some(InjectionMethod::Blocked);
-            // "Never type into password fields" refused a field it can't check
-            // (every field, on Linux). That may be ordinary text, so the dictation
-            // is kept in History and left on the clipboard, as Settings promises.
-            // A field known to be a password keeps nothing.
-            if self.injection.secure_status() == crate::types::SecureFieldStatus::Unknown {
-                let on_clipboard = self.injection.leave_on_clipboard(&text);
-                out.transcript = Some(text);
-                self.fail(
-                    &mut out,
-                    if on_clipboard {
-                        "Didn't type: this field can't be checked. It's on your clipboard."
-                    } else {
-                        "Didn't type: this field can't be checked. It's saved in History."
-                    },
-                );
-                return out;
-            }
-            self.fail(&mut out, "Can't dictate into password fields");
-            return out;
-        }
-        let delivery = self.deliver_to_target(&text, out.app.as_deref());
+        let (delivery, secure_status) =
+            self.deliver_to_target_with_status(&text, out.app.as_deref());
         out.injection_ms = delivery.ms;
         out.injection_method = Some(delivery.method);
         out.result = delivery.result;
-        out.transcript = Some(text);
         match delivery.result {
+            InjectionResult::BlockedSecureField => {
+                tracing::info!("injection blocked: focused field is (or may be) a password field");
+                // "Never type into password fields" refused a field it can't check
+                // (every field, on Linux). That may be ordinary text, so the dictation
+                // is kept in History and left on the clipboard, as Settings promises.
+                // A field known to be a password keeps nothing.
+                if secure_status == crate::types::SecureFieldStatus::Unknown {
+                    let on_clipboard = self.injection.leave_on_clipboard(&text);
+                    out.transcript = Some(text);
+                    self.fail(
+                        &mut out,
+                        if on_clipboard {
+                            "Didn't type: this field can't be checked. It's on your clipboard."
+                        } else {
+                            "Didn't type: this field can't be checked. It's saved in History."
+                        },
+                    );
+                    return out;
+                }
+                self.fail(&mut out, "Can't dictate into password fields");
+                return out;
+            }
             InjectionResult::Success => {
-                let typed = out.transcript.clone().unwrap_or_default();
-                self.remember_insertion(&typed, out.app.clone());
+                out.transcript = Some(text.clone());
+                self.remember_insertion(&text, out.app.clone());
                 if lost_audio {
                     self.fail(&mut out, "Some audio was lost. The rest was inserted.");
                 } else {
@@ -1598,6 +1602,7 @@ impl DictationCoordinator {
                 }
             }
             _ => {
+                out.transcript = Some(text);
                 out.inject_error = delivery.error;
                 let msg = if delivery.method == InjectionMethod::Clipboard {
                     "Couldn't insert text. Press Ctrl+V to paste it."
@@ -2103,6 +2108,14 @@ impl DictationCoordinator {
     /// to 8 s for it (Mac `waitForReturn`). If it never does, nothing is typed
     /// anywhere else: the text is left on the clipboard instead.
     fn deliver_to_target(&mut self, text: &str, app: Option<&str>) -> Delivery {
+        self.deliver_to_target_with_status(text, app).0
+    }
+
+    fn deliver_to_target_with_status(
+        &mut self,
+        text: &str,
+        app: Option<&str>,
+    ) -> (Delivery, crate::types::SecureFieldStatus) {
         if let Some(target) = self.target_window {
             if !self.bring_back(target) {
                 tracing::warn!(
@@ -2113,26 +2126,32 @@ impl DictationCoordinator {
                 } else {
                     InjectionMethod::Failed
                 };
-                return Delivery {
-                    result: InjectionResult::Failed,
-                    method,
-                    error: Some("The app you dictated into isn't in front any more.".into()),
-                    ms: 0,
-                };
+                return (
+                    Delivery {
+                        result: InjectionResult::Failed,
+                        method,
+                        error: Some("The app you dictated into isn't in front any more.".into()),
+                        ms: 0,
+                    },
+                    crate::types::SecureFieldStatus::Unknown,
+                );
             }
         }
         // One of Orttaai's own windows: the window takes the text itself.
         if let Some(target) = self.target_window {
             if self.windows.insert_into_own(target, text) {
-                return Delivery {
-                    result: InjectionResult::Success,
-                    method: InjectionMethod::Typed,
-                    error: None,
-                    ms: 0,
-                };
+                return (
+                    Delivery {
+                        result: InjectionResult::Success,
+                        method: InjectionMethod::Typed,
+                        error: None,
+                        ms: 0,
+                    },
+                    crate::types::SecureFieldStatus::NotSecure,
+                );
             }
         }
-        self.injection.deliver(text, app)
+        self.injection.deliver_with_status(text, app)
     }
 
     /// Whether `target` is (or comes back to) the front.

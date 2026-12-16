@@ -69,6 +69,17 @@ const SUPPLEMENTAL_WORDS: &[&str] = &[
     "unmute",
     "touchpad",
     "trackpad",
+    "gotta",
+    "kinda",
+    "sorta",
+    "outta",
+    "lotta",
+    "dunno",
+    "lemme",
+    "gimme",
+    "coulda",
+    "shoulda",
+    "woulda",
 ];
 
 /// Contractions whose base is not simply the part before the apostrophe.
@@ -81,6 +92,7 @@ const CONTRACTION_SUFFIXES: &[&str] = &["n't", "'s", "'m", "'re", "'ve", "'ll", 
 
 const SUFFIX_RULES: &[(&str, &[&str])] = &[
     ("ies", &["y"]),
+    ("ves", &["f", "fe"]),
     ("es", &[""]),
     ("s", &[""]),
     ("ed", &["", "e"]),
@@ -91,6 +103,165 @@ const SUFFIX_RULES: &[(&str, &[&str])] = &[
     ("ers", &["", "e"]),
     ("est", &["", "e"]),
     ("ness", &[""]),
+];
+
+/// Closed-class English irregular plurals and verb forms mapped to their
+/// listed base lemma so `stems`, `is_real_word`, and retention matching work
+/// cleanly in both directions ("woman" ↔ "women", "foot" ↔ "feet", "hold" ↔ "held").
+const IRREGULAR_BASES: &[(&str, &str)] = &[
+    ("women", "woman"),
+    ("feet", "foot"),
+    ("men", "man"),
+    ("children", "child"),
+    ("teeth", "tooth"),
+    ("mice", "mouse"),
+    ("geese", "goose"),
+    ("oxen", "ox"),
+    ("dice", "die"),
+    ("held", "hold"),
+    ("built", "build"),
+    ("sent", "send"),
+    ("spent", "spend"),
+    ("lent", "lend"),
+    ("bent", "bend"),
+    ("burnt", "burn"),
+    ("learnt", "learn"),
+    ("dreamt", "dream"),
+    ("went", "go"),
+    ("saw", "see"),
+    ("wrote", "write"),
+    ("written", "write"),
+    ("took", "take"),
+    ("taken", "take"),
+    ("gave", "give"),
+    ("given", "give"),
+    ("drove", "drive"),
+    ("driven", "drive"),
+    ("chose", "choose"),
+    ("chosen", "choose"),
+    ("spoke", "speak"),
+    ("spoken", "speak"),
+    ("broke", "break"),
+    ("broken", "break"),
+    ("stole", "steal"),
+    ("stolen", "steal"),
+    ("woke", "wake"),
+    ("woken", "wake"),
+    ("wore", "wear"),
+    ("worn", "wear"),
+    ("tore", "tear"),
+    ("torn", "tear"),
+    ("swore", "swear"),
+    ("sworn", "swear"),
+    ("bore", "bear"),
+    ("shook", "shake"),
+    ("shaken", "shake"),
+    ("bought", "buy"),
+    ("brought", "bring"),
+    ("caught", "catch"),
+    ("taught", "teach"),
+    ("thought", "think"),
+    ("fought", "fight"),
+    ("sought", "seek"),
+    ("felt", "feel"),
+    ("dealt", "deal"),
+    ("kept", "keep"),
+    ("slept", "sleep"),
+    ("swept", "sweep"),
+    ("wept", "weep"),
+    ("crept", "creep"),
+    ("leapt", "leap"),
+    ("left", "leave"),
+    ("lost", "lose"),
+    ("made", "make"),
+    ("meant", "mean"),
+    ("met", "meet"),
+    ("paid", "pay"),
+    ("laid", "lay"),
+    ("said", "say"),
+    ("ran", "run"),
+    ("sat", "sit"),
+    ("sold", "sell"),
+    ("told", "tell"),
+    ("stood", "stand"),
+    ("understood", "understand"),
+    ("won", "win"),
+    ("found", "find"),
+    ("bound", "bind"),
+    ("wound", "wind"),
+    ("ground", "grind"),
+    ("heard", "hear"),
+    ("knew", "know"),
+    ("known", "know"),
+    ("grew", "grow"),
+    ("grown", "grow"),
+    ("flew", "fly"),
+    ("flown", "fly"),
+    ("blew", "blow"),
+    ("threw", "throw"),
+    ("thrown", "throw"),
+    ("drew", "draw"),
+    ("drawn", "draw"),
+    ("came", "come"),
+    ("became", "become"),
+    ("began", "begin"),
+    ("begun", "begin"),
+    ("drank", "drink"),
+    ("drunk", "drink"),
+    ("rang", "ring"),
+    ("rung", "ring"),
+    ("sang", "sing"),
+    ("sung", "sing"),
+    ("sank", "sink"),
+    ("sunk", "sink"),
+    ("swam", "swim"),
+    ("swum", "swim"),
+    ("sprang", "spring"),
+    ("shrunk", "shrink"),
+    ("spun", "spin"),
+    ("hung", "hang"),
+    ("dug", "dig"),
+    ("stuck", "stick"),
+    ("struck", "strike"),
+    ("swung", "swing"),
+    ("clung", "cling"),
+    ("flung", "fling"),
+    ("stung", "sting"),
+    ("wrung", "wring"),
+    ("fed", "feed"),
+    ("led", "lead"),
+    ("bred", "breed"),
+    ("fled", "flee"),
+    ("bled", "bleed"),
+    ("sped", "speed"),
+    ("got", "get"),
+    ("gotten", "get"),
+    ("forgot", "forget"),
+    ("forgotten", "forget"),
+    ("shot", "shoot"),
+    ("lit", "light"),
+    ("bit", "bite"),
+    ("bitten", "bite"),
+    ("hid", "hide"),
+    ("hidden", "hide"),
+    ("slid", "slide"),
+    ("rode", "ride"),
+    ("ridden", "ride"),
+    ("rose", "rise"),
+    ("risen", "rise"),
+    ("froze", "freeze"),
+    ("frozen", "freeze"),
+    ("ate", "eat"),
+    ("eaten", "eat"),
+    ("fell", "fall"),
+    ("fallen", "fall"),
+    ("beaten", "beat"),
+    ("forgave", "forgive"),
+    ("forgiven", "forgive"),
+    ("mistaken", "mistake"),
+    ("overcome", "overcome"),
+    ("undone", "undo"),
+    ("forsook", "forsake"),
 ];
 
 /// False when the word list could not be loaded, in which case callers must
@@ -135,6 +306,32 @@ pub fn is_real_word(word: &str) -> bool {
     stems(&word).iter().any(|s| list.contains(s.as_str()))
 }
 
+/// British spellings against the list's American ones, as `(ending or group,
+/// listed form)`: colour, organise, paralyse, kilometre, dialogue, licence,
+/// practise, programme, fulfil, skilful.
+const BRITISH_SPELLINGS: &[(&str, &str)] = &[
+    ("our", "or"),
+    ("is", "iz"),
+    ("ys", "yz"),
+    ("tre", "ter"),
+    ("ogue", "og"),
+    ("ence", "ense"),
+    ("ise", "ice"),
+    ("amme", "am"),
+    ("l", "ll"),
+];
+
+/// [`is_real_word`], also taking British spellings of listed words.
+pub fn is_known_spelling(word: &str) -> bool {
+    is_real_word(word)
+        || BRITISH_SPELLINGS.iter().any(|(british, listed)| {
+            word.match_indices(british).any(|(at, group)| {
+                let rest = &word[at + group.len()..];
+                is_real_word(&format!("{}{listed}{rest}", &word[..at]))
+            })
+        })
+}
+
 fn is_contraction(word: &str) -> bool {
     if IRREGULAR_CONTRACTIONS.contains(&word) {
         return true;
@@ -154,6 +351,11 @@ fn is_contraction(word: &str) -> bool {
 /// parties → party). Not checked against the word list.
 pub fn stems(word: &str) -> Vec<String> {
     let mut out = Vec::new();
+    for &(form, base) in IRREGULAR_BASES {
+        if form == word {
+            out.push(base.to_string());
+        }
+    }
     for (suffix, restorations) in SUFFIX_RULES {
         let Some(stem) = word.strip_suffix(suffix) else {
             continue;
@@ -258,6 +460,33 @@ mod tests {
             "freemium",
         ] {
             assert!(is_real_word(w), "{w}");
+        }
+    }
+
+    #[test]
+    fn british_spellings_of_listed_words_are_known() {
+        for w in [
+            "colour",
+            "favourite",
+            "behaviours",
+            "organise",
+            "organisation",
+            "recognised",
+            "analyse",
+            "centre",
+            "kilometres",
+            "programme",
+            "licence",
+            "practise",
+            "fulfil",
+            "skilful",
+            "cancelled",
+            "colors",
+        ] {
+            assert!(is_known_spelling(w), "{w}");
+        }
+        for w in ["cirlining", "exponentally", "brekfast", "vercel", "olour"] {
+            assert!(!is_known_spelling(w), "{w}");
         }
     }
 

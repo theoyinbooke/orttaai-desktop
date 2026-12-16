@@ -48,6 +48,29 @@ pub const MAX_DETAIL_LENGTH: usize = 140;
 /// at most three highlights, the ones people will notice, in plain words.
 pub const RELEASES: &[Release] = &[
     Release {
+        version: "1.26.0",
+        items: &[
+            Item {
+                id: "1.26.0-faster-polish",
+                title: "Faster, sharper Polish Pro v3",
+                detail: "Built-in Polish Pro v3 runs ~2x faster on GPU, ranks hints by usage, preserves casing, and catches dropped clauses or cut-off edits.",
+                art: Art::Symbol("bolt"),
+            },
+            Item {
+                id: "1.26.0-steady-sync",
+                title: "Wi-Fi Link sync stays connected",
+                detail: "Link now automatically rediscovers your Mac if its port or IP changes on home Wi-Fi, and Sync Now wakes it right away.",
+                art: Art::Symbol("devices"),
+            },
+            Item {
+                id: "1.26.0-instant-paste",
+                title: "No more paste stalls on Windows",
+                detail: "Dictating into Claude, T3 Code, and browsers skips slow clipboard formats and redundant UI checks so text lands without pauses.",
+                art: Art::Updates,
+            },
+        ],
+    },
+    Release {
         version: "1.25.0",
         items: &[
             Item {

@@ -12,9 +12,11 @@
 //!
 //! The full transcript pipeline lives in [`crate::text`].
 
-use crate::text::chars::normalized_key;
+use crate::text::chars::{is_title_form, normalized_key};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
+use std::collections::HashMap;
 
 /// One dictionary rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +143,46 @@ impl MemoryService {
         &self.snippets
     }
 
+    /// The spellings the dictionary writes, most-used first: what polish and
+    /// voice edit may be told to write. Rows that share a target (ignoring
+    /// case and spacing) are one word, with their uses added up and the
+    /// most-used row's spelling. Ties go alphabetically, so the order never
+    /// depends on how the rows were loaded. Snippet triggers aren't included:
+    /// they are phrases you say, not words you write.
+    pub fn targets_by_use(&self) -> Vec<String> {
+        struct Word<'a> {
+            spelling: &'a str,
+            spelling_uses: i64,
+            uses: i64,
+        }
+        let mut words: HashMap<String, Word<'_>> = HashMap::new();
+        for rule in &self.dictionary {
+            let spelling = rule.target.trim();
+            let key = normalized_key(spelling);
+            if key.is_empty() {
+                continue;
+            }
+            let uses = rule.usage_count.max(0);
+            let word = words.entry(key).or_insert(Word {
+                spelling,
+                spelling_uses: uses,
+                uses: 0,
+            });
+            word.uses = word.uses.saturating_add(uses);
+            if (Reverse(uses), spelling) < (Reverse(word.spelling_uses), word.spelling) {
+                word.spelling = spelling;
+                word.spelling_uses = uses;
+            }
+        }
+        let mut ordered: Vec<(String, Word<'_>)> = words.into_iter().collect();
+        ordered
+            .sort_by(|(a_key, a), (b_key, b)| b.uses.cmp(&a.uses).then_with(|| a_key.cmp(b_key)));
+        ordered
+            .into_iter()
+            .map(|(_, word)| word.spelling.to_string())
+            .collect()
+    }
+
     /// Leave every pair `decided(source, target)` names to the sound check:
     /// it stays in the dictionary (its word is still known), but its text
     /// rule no longer rewrites every time the source is written.
@@ -227,7 +269,7 @@ impl MemoryService {
             let Some(re) = phrase_regex(&rule.trigger, false) else {
                 continue;
             };
-            let (next, count) = replace_phrase(&re, &value, &rule.expansion);
+            let (next, count) = replace_phrase(&re, &value, |_| rule.expansion.clone());
             if count > 0 {
                 value = next;
                 fired.push(rule.trigger.clone());
@@ -277,12 +319,21 @@ impl CompiledDictionary {
     }
 
     /// Replace every whole-phrase occurrence of each source with its target,
-    /// one rule after another (a later rule sees earlier replacements).
+    /// one rule after another (a later rule sees earlier replacements). A row
+    /// that only names a word ("claude" for "claude") says nothing about its
+    /// capitals, so "Claude" stays as it was written.
     pub fn apply(&self, text: &str) -> DictionaryPass {
         let mut value = text.to_string();
         let mut hits = Vec::new();
         for (rule, re) in &self.rules {
-            let (next, count) = replace_phrase(re, &value, &rule.target);
+            let names_itself = rule.source.trim() == rule.target;
+            let (next, count) = replace_phrase(re, &value, |written| {
+                if names_itself && is_title_form(written, &rule.target) {
+                    written.to_string()
+                } else {
+                    rule.target.clone()
+                }
+            });
             if count == 0 {
                 continue;
             }
@@ -314,8 +365,9 @@ fn is_word_char(c: char) -> bool {
 }
 
 /// Replace whole-phrase matches of `re` (not touching a letter, digit or `_`
-/// on either side) with `replacement`, literally.
-fn replace_phrase(re: &Regex, text: &str, replacement: &str) -> (String, usize) {
+/// on either side) with what `replacement` gives for the matched text,
+/// literally.
+fn replace_phrase(re: &Regex, text: &str, replacement: impl Fn(&str) -> String) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     let mut pos = 0;
@@ -334,7 +386,7 @@ fn replace_phrase(re: &Regex, text: &str, replacement: &str) -> (String, usize) 
             .is_none_or(|c| !is_word_char(c));
         if before_ok && after_ok && m.end() > m.start() {
             out.push_str(&text[cursor..m.start()]);
-            out.push_str(replacement);
+            out.push_str(&replacement(m.as_str()));
             cursor = m.end();
             pos = m.end();
             count += 1;
@@ -440,5 +492,69 @@ mod tests {
         assert_eq!(m.apply("send my addr, please"), "send 123 Main St, please");
         let (_, fired) = m.expand_inline_snippets("my addr and my addr");
         assert_eq!(fired, vec!["my addr".to_string()]);
+    }
+
+    fn rule(source: &str, target: &str, usage_count: i64) -> DictionaryRule {
+        DictionaryRule {
+            id: None,
+            source: source.into(),
+            target: target.into(),
+            case_sensitive: false,
+            usage_count,
+        }
+    }
+
+    #[test]
+    fn targets_come_most_used_first_with_aliases_added_up() {
+        let mut m = MemoryService::new();
+        m.add_dictionary_rule(rule("super base", "Supabase", 4));
+        m.add_dictionary_rule(rule("a wrong word", "Alright", 0));
+        m.add_dictionary_rule(rule("get hub", "GitHub", 5));
+        // Three ways to Orttaai: 2 + 3 + 1 uses beat GitHub's 5. Its
+        // spelling is the most-used row's.
+        m.add_dictionary_rule(rule("or tie", "orttaai", 2));
+        m.add_dictionary_rule(rule("autai", "Orttaai", 3));
+        m.add_dictionary_rule(rule("or tai", " Orttaai ", 1));
+        m.add_dictionary_rule(rule("bear code", "Aardvark", 0));
+        m.add_dictionary_rule(rule("nothing", "  ", 9));
+        m.add_snippet("my address", "12 Harbour Road");
+        let expected = vec!["Orttaai", "GitHub", "Supabase", "Aardvark", "Alright"];
+        assert_eq!(m.targets_by_use(), expected);
+
+        // However the rows were loaded.
+        let mut reversed = MemoryService::new();
+        for r in m.dictionary().iter().rev() {
+            reversed.add_dictionary_rule(r.clone());
+        }
+        assert_eq!(reversed.targets_by_use(), expected);
+        assert!(MemoryService::new().targets_by_use().is_empty());
+    }
+
+    #[test]
+    fn a_row_that_only_names_a_word_keeps_its_capital() {
+        let mut m = MemoryService::new();
+        m.add_term("claude", "claude");
+        m.add_term("voice note", "voice note");
+        m.add_term("macos", "macOS");
+        m.add_term("iOS", "iOS");
+        m.add_term("github", "GitHub");
+        let written = |text: &str| m.apply_dictionary(text).text;
+        assert_eq!(
+            written("Claude and claude. Voice Note, voice note."),
+            "Claude and claude. Voice Note, voice note."
+        );
+        assert_eq!(written("CLAUDE said"), "claude said");
+        assert_eq!(
+            written("Macos, ios, Ios and Github"),
+            "macOS, iOS, iOS and GitHub"
+        );
+        // It still counts as a use of the word.
+        assert_eq!(m.apply_dictionary("Claude").hits[0].count, 1);
+
+        // Asking for the lowercase spelling of a capitalised word is honoured.
+        let mut m = MemoryService::new();
+        m.add_term("Slack", "slack");
+        m.add_term("NPM", "npm");
+        assert_eq!(m.apply_dictionary("Slack and Npm").text, "slack and npm");
     }
 }

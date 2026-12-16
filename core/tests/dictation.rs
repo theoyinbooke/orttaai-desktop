@@ -1595,6 +1595,36 @@ impl ClipNow for Arc<MockClipboard> {
     }
 }
 
+#[test]
+fn dictation_queries_secure_field_exactly_once_for_normal_and_strict_blocked_flows() {
+    let inj = MockTextInjector::new();
+    let checks = inj.secure_checks();
+    let mut r = rig("hello world from surface ultra", inj, MemoryService::new());
+    r.coord.on_press().unwrap();
+    let out = r.coord.on_release().unwrap();
+    assert_eq!(out.result, InjectionResult::Success);
+    assert_eq!(
+        checks.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "normal dictation must not query UI Automation twice"
+    );
+
+    let inj_unknown = MockTextInjector::unknown();
+    let unknown_checks = inj_unknown.secure_checks();
+    let mut r2 = rig("strict mode text", inj_unknown, MemoryService::new());
+    r2.coord.set_strict_secure(true);
+    r2.coord.on_press().unwrap();
+    let out2 = r2.coord.on_release().unwrap();
+    assert_eq!(out2.result, InjectionResult::BlockedSecureField);
+    assert_eq!(out2.transcript.as_deref(), Some("strict mode text"));
+    assert_eq!(r2.clip.get_text_now().as_deref(), Some("strict mode text"));
+    assert_eq!(
+        unknown_checks.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "strict-blocked dictation must also query UI Automation only once"
+    );
+}
+
 #[allow(dead_code)]
 fn _assert_send(_: &Mutex<DictationCoordinator>) {}
 

@@ -64,10 +64,14 @@ impl TextOptions {
     }
 
     fn is_english(&self) -> bool {
-        self.language == "en"
-            || self.language.starts_with("en-")
-            || self.language.starts_with("en_")
+        is_english(&self.language)
     }
+}
+
+/// Whether a dictation language setting is English ("en", "en-GB"). "auto"
+/// isn't: it may turn out to be any language.
+pub fn is_english(language: &str) -> bool {
+    language == "en" || language.starts_with("en-") || language.starts_with("en_")
 }
 
 /// The pipeline's output.
@@ -236,18 +240,21 @@ impl TextProcessor {
         out
     }
 
+    /// Active dictionary targets, most-used first: the words polish and voice
+    /// edit are told how to spell. See [`MemoryService::targets_by_use`].
+    pub fn dictionary_targets(&self) -> Vec<String> {
+        self.memory.targets_by_use()
+    }
+
     /// Active dictionary targets and snippet triggers, most-used first (Mac
     /// `vocabularyBiasTerms`). Dictionary targets are the spellings the
     /// recognizer should produce; snippet triggers are the phrases the user
     /// actually speaks.
     pub fn vocabulary_terms(&self) -> Vec<String> {
-        let mut targets: Vec<_> = self.memory.dictionary().iter().collect();
-        targets.sort_by_key(|r| std::cmp::Reverse(r.usage_count));
         let mut triggers: Vec<_> = self.memory.snippets().iter().collect();
         triggers.sort_by_key(|s| std::cmp::Reverse(s.usage_count));
-        targets
+        self.dictionary_targets()
             .into_iter()
-            .map(|r| r.target.clone())
             .chain(triggers.into_iter().map(|s| s.trigger.clone()))
             .collect()
     }

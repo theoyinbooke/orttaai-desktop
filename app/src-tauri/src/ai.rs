@@ -55,6 +55,15 @@ fn store() -> Result<Store, String> {
     Store::open_default().map_err(err)
 }
 
+/// The dictionary's spellings, most-used first, as dictation's polish and
+/// voice edit get them; none when the store can't be read.
+fn dictionary_targets() -> Vec<String> {
+    store()
+        .and_then(|st| st.load_memory_rules().map_err(err))
+        .map(|memory| memory.targets_by_use())
+        .unwrap_or_default()
+}
+
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
@@ -329,9 +338,21 @@ pub async fn ai_warm_models() -> Result<Vec<WarmResult>, String> {
         targets
             .into_iter()
             .map(|(c, m)| {
-                c.warm(&m, 40_000)
-                    .map(|ms| WarmResult { model: m, ms })
-                    .map_err(|e| llm::error_text(&e))
+                if s.polish_enabled
+                    && s.polish_engine == PolishEngine::PolishProV3
+                    && catalog::is_polish_pro_v3_model(&m)
+                {
+                    let protected = dictionary_targets();
+                    let polisher = Polisher::new(
+                        c,
+                        PolishOptions::from_settings(&s).with_protected_words(protected),
+                    );
+                    polisher.warm_now().map(|ms| WarmResult { model: m, ms })
+                } else {
+                    c.warm(&m, 40_000)
+                        .map(|ms| WarmResult { model: m, ms })
+                        .map_err(|e| llm::error_text(&e))
+                }
             })
             .collect()
     })
@@ -469,15 +490,6 @@ pub async fn ai_polish_test(text: String) -> Result<PolishOutcome, String> {
             polish_enabled: true,
             ..settings()
         };
-        let protected = store()
-            .and_then(|st| st.list_dictionary().map_err(err))
-            .map(|d| {
-                d.into_iter()
-                    .filter(|e| e.is_active)
-                    .map(|e| e.target)
-                    .collect()
-            })
-            .unwrap_or_default();
         let client = if s.polish_engine == PolishEngine::PolishProV3 {
             polish_pro_v3_client(&s)
         } else {
@@ -485,7 +497,7 @@ pub async fn ai_polish_test(text: String) -> Result<PolishOutcome, String> {
         };
         let polisher = Polisher::new(
             client,
-            PolishOptions::from_settings(&s).with_protected_words(protected),
+            PolishOptions::from_settings(&s).with_protected_words(dictionary_targets()),
         );
         Ok(polisher.polish(&text, None))
     })
@@ -509,15 +521,7 @@ pub async fn ai_rewrite_selection(
                 if let Some(v3) = catalog::installed_polish_pro_v3(&names) {
                     client = v3_client;
                     opts.model = v3;
-                    opts.word_hints = store()
-                        .and_then(|st| st.list_dictionary().map_err(err))
-                        .map(|d| {
-                            d.into_iter()
-                                .filter(|e| e.is_active)
-                                .map(|e| e.target)
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    opts.word_hints = dictionary_targets();
                 }
             }
         }

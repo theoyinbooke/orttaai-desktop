@@ -129,9 +129,17 @@ pub fn response_format(schema: &Value) -> Value {
 /// `delta.reasoning_content` (LM Studio, DeepSeek) or `delta.reasoning`.
 pub fn read_sse_stream(
     reader: impl BufRead,
-    mut on_delta: Option<&mut dyn FnMut(ChatDelta)>,
+    on_delta: Option<&mut dyn FnMut(ChatDelta)>,
     cancel: &AtomicBool,
 ) -> Result<ChatReply> {
+    read_sse_stream_with_finish(reader, on_delta, cancel).map(|(reply, _)| reply)
+}
+
+fn read_sse_stream_with_finish(
+    reader: impl BufRead,
+    mut on_delta: Option<&mut dyn FnMut(ChatDelta)>,
+    cancel: &AtomicBool,
+) -> Result<(ChatReply, Option<String>)> {
     let mut content = String::new();
     let mut thinking = String::new();
     let mut finish: Option<String> = None;
@@ -196,10 +204,12 @@ pub fn read_sse_stream(
             finish = Some(r.to_string());
         }
     }
-    finish_reply("LM Studio", content, thinking).map_err(|e| match finish {
-        Some(r) => CoreError::Llm(format!("{} finish_reason={r}.", super::error_text(&e))),
-        None => e,
-    })
+    let reply =
+        finish_reply("LM Studio", content, thinking).map_err(|e| match finish.as_deref() {
+            Some(r) => CoreError::Llm(format!("{} finish_reason={r}.", super::error_text(&e))),
+            None => e,
+        })?;
+    Ok((reply, finish))
 }
 
 /// `choices[0].text` from a `/v1/completions` body.
@@ -392,6 +402,47 @@ mod client {
         fn ttl() -> u64 {
             ttl_seconds("5m").unwrap_or(300)
         }
+
+        fn chat_cancellable_with_finish(
+            &self,
+            messages: &[ChatMessage],
+            opts: &ChatOptions,
+            on_delta: Option<&mut dyn FnMut(ChatDelta)>,
+            cancel: &AtomicBool,
+        ) -> Result<(ChatReply, Option<String>)> {
+            // `think` and `num_ctx` are Ollama concepts: LM Studio reasoning
+            // models decide for themselves and context is fixed at load time.
+            let msgs: Vec<Value> = messages
+                .iter()
+                .filter(|m| !m.content.trim().is_empty())
+                .map(|m| serde_json::json!({ "role": m.role, "content": m.content.trim() }))
+                .collect();
+            if msgs.is_empty() {
+                return Err(CoreError::Llm(
+                    "Missing chat messages for LM Studio.".into(),
+                ));
+            }
+            let model = self.ensure_model(&opts.model)?;
+            let mut payload = serde_json::json!({
+                "model": model,
+                "messages": msgs,
+                "stream": true,
+                "temperature": opts.temperature.unwrap_or(0.0),
+                "ttl": opts.keep_alive_secs.unwrap_or_else(Self::ttl),
+            });
+            if let Some(n) = opts.max_tokens {
+                payload["max_tokens"] = serde_json::json!(n.clamp(1, 16_000));
+            }
+            if let Some(schema) = &opts.json_schema {
+                payload["response_format"] = response_format(schema);
+            }
+            let ctx = self.ctx(opts.timeout_ms)?;
+            let resp = http::post_json(&ctx, &self.url("/v1/chat/completions"), &payload)?;
+            if !resp.is_success() {
+                return Err(ctx.status_error(resp));
+            }
+            read_sse_stream_with_finish(BufReader::new(resp.body), on_delta, cancel)
+        }
     }
 
     impl LlmClient for LmStudioClient {
@@ -432,45 +483,22 @@ mod client {
             on_delta: Option<&mut dyn FnMut(ChatDelta)>,
             cancel: &AtomicBool,
         ) -> Result<ChatReply> {
-            // `think` and `num_ctx` are Ollama concepts: LM Studio reasoning
-            // models decide for themselves and context is fixed at load time.
-            let msgs: Vec<Value> = messages
-                .iter()
-                .filter(|m| !m.content.trim().is_empty())
-                .map(|m| serde_json::json!({ "role": m.role, "content": m.content.trim() }))
-                .collect();
-            if msgs.is_empty() {
-                return Err(CoreError::Llm(
-                    "Missing chat messages for LM Studio.".into(),
-                ));
-            }
-            let model = self.ensure_model(&opts.model)?;
-            let mut payload = serde_json::json!({
-                "model": model,
-                "messages": msgs,
-                "stream": true,
-                "temperature": opts.temperature.unwrap_or(0.0),
-                "ttl": opts.keep_alive_secs.unwrap_or_else(Self::ttl),
-            });
-            if let Some(n) = opts.max_tokens {
-                payload["max_tokens"] = serde_json::json!(n.clamp(1, 16_000));
-            }
-            if let Some(schema) = &opts.json_schema {
-                payload["response_format"] = response_format(schema);
-            }
-            let ctx = self.ctx(opts.timeout_ms)?;
-            let resp = http::post_json(&ctx, &self.url("/v1/chat/completions"), &payload)?;
-            if !resp.is_success() {
-                return Err(ctx.status_error(resp));
-            }
-            read_sse_stream(BufReader::new(resp.body), on_delta, cancel)
+            self.chat_cancellable_with_finish(messages, opts, on_delta, cancel)
+                .map(|(reply, _)| reply)
         }
 
         fn generate(&self, req: &GenerateRequest, opts: &ChatOptions) -> Result<String> {
             if !req.raw {
-                return Ok(self
-                    .chat(&[ChatMessage::user(req.prompt.trim())], opts, None)?
-                    .content);
+                let (reply, finish) = self.chat_cancellable_with_finish(
+                    &[ChatMessage::user(req.prompt.trim())],
+                    opts,
+                    None,
+                    &AtomicBool::new(false),
+                )?;
+                if req.whole_answer && finish.as_deref() == Some("length") {
+                    return Err(super::super::cut_short());
+                }
+                return Ok(reply.content);
             }
             let model = self.ensure_model(&opts.model)?;
             let mut payload = serde_json::json!({
@@ -488,6 +516,9 @@ mod client {
             }
             let ctx = self.ctx(opts.timeout_ms)?;
             let json = http::post_json_value(&ctx, &self.url("/v1/completions"), &payload)?;
+            if req.whole_answer && json["choices"][0]["finish_reason"] == "length" {
+                return Err(super::super::cut_short());
+            }
             parse_completion_text(&json)
                 .ok_or_else(|| CoreError::Llm("LM Studio returned an empty response.".into()))
         }

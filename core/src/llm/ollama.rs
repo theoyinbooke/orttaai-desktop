@@ -461,6 +461,9 @@ mod client {
                 .unwrap_or("")
                 .trim()
                 .to_string();
+            if req.whole_answer && !text.is_empty() && json["done_reason"] == "length" {
+                return Err(super::super::cut_short());
+            }
             if text.is_empty() {
                 let thinking = json
                     .get("thinking")

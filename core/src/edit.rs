@@ -325,14 +325,18 @@ pub fn rewrite_selection_with_hints(
     if model.is_empty() {
         return Err(CoreError::Llm("No edit model configured".into()));
     }
+    let on_polish_model = crate::llm::catalog::is_polish_pro_v3_model(model);
     let opts = ChatOptions {
         temperature: Some(0.0),
         think: Some(false),
         max_tokens: Some(num_predict_tokens(selection.chars().count())),
         timeout_ms: Some(timeout_ms.max(recommended_minimum_timeout_ms(model))),
+        // An edit on the polish model mustn't have Ollama or LM Studio unload
+        // it a few minutes later, ahead of the next dictation.
+        keep_alive_secs: on_polish_model.then_some(crate::polish::POLISH_KEEP_ALIVE_SECS),
         ..ChatOptions::model(model)
     };
-    let request = if crate::llm::catalog::is_polish_pro_v3_model(model) {
+    let request = if on_polish_model {
         GenerateRequest::raw(
             crate::polish::polish_pro_v3::edit_prompt(selection, instruction, word_hints),
             crate::polish::polish_pro_v3::STOP,
@@ -340,7 +344,7 @@ pub fn rewrite_selection_with_hints(
     } else {
         GenerateRequest::new(edit_prompt(selection, instruction))
     };
-    let raw = client.generate(&request, &opts)?;
+    let raw = client.generate(&request.whole(), &opts)?;
     sanitize_edit_output(&raw, selection, instruction)
         .ok_or_else(|| CoreError::Llm("Couldn't apply the edit".into()))
 }

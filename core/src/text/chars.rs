@@ -150,6 +150,30 @@ pub fn normalized_key(text: &str) -> String {
         .to_lowercase()
 }
 
+/// `written` is the all-lowercase `plain` with nothing but capitals at the
+/// start of words added: "Claude" for "claude", "Voice Note" for "voice note".
+/// A lowercase spelling carries no casing of its own, so that form is the same
+/// word at the start of a sentence or as a name, not a misspelling. "NPM" for
+/// "npm" isn't one, nor is any form of a word with capitals ("Iphone" for
+/// "iPhone").
+pub fn is_title_form(written: &str, plain: &str) -> bool {
+    if plain.chars().any(char::is_uppercase) || written.to_lowercase() != plain.to_lowercase() {
+        return false;
+    }
+    let mut capitals = 0usize;
+    let mut previous = None;
+    for c in written.chars() {
+        if c.is_uppercase() {
+            if previous.is_some_and(is_word_char) {
+                return false;
+            }
+            capitals += 1;
+        }
+        previous = Some(c);
+    }
+    capitals > 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,6 +196,28 @@ mod tests {
         assert_eq!(edit_distance("kitten", "sitting"), 3);
         assert_eq!(edit_distance("", "abc"), 3);
         assert_eq!(edit_distance("same", "same"), 0);
+    }
+
+    #[test]
+    fn title_forms_only_add_capitals_at_word_starts() {
+        for (written, plain) in [
+            ("Claude", "claude"),
+            ("Voice Note", "voice note"),
+            ("Voice note", "voice note"),
+            ("Élan", "élan"),
+        ] {
+            assert!(is_title_form(written, plain), "{written} / {plain}");
+        }
+        for (written, plain) in [
+            ("claude", "claude"),
+            ("NPM", "npm"),
+            ("cLaude", "claude"),
+            ("Iphone", "iPhone"),
+            ("Github", "GitHub"),
+            ("Claudia", "claude"),
+        ] {
+            assert!(!is_title_form(written, plain), "{written} / {plain}");
+        }
     }
 
     #[test]

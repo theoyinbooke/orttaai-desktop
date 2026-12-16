@@ -461,6 +461,8 @@ fn vocabulary_terms_use_targets_and_triggers_most_used_first() {
     assert!(prompt.contains("Olanrewaju") && prompt.contains("WhisperKit"));
     assert!(!prompt.contains("Theo"), "expansions are typed, not spoken");
     assert!(prompt.ends_with('.'));
+    // What polish is told to write leaves the spoken triggers out.
+    assert_eq!(p.dictionary_targets(), vec!["WhisperKit", "Olanrewaju"]);
     assert!(processor(all_on(), MemoryService::new())
         .vocabulary_prompt()
         .is_none());
@@ -776,5 +778,18 @@ fn fuzzy_pass_raises_recall_without_false_rewrites() {
     assert!(
         held_after > held_before,
         "no recall gain on the held-out half"
+    );
+}
+
+#[test]
+fn capitals_survive_a_lowercase_dictionary_word() {
+    let mut m = MemoryService::new();
+    m.add_dictionary_rule(rule("claude", "claude", 3));
+    m.add_dictionary_rule(rule("cloud code", "claude code", 1));
+    m.add_dictionary_rule(rule("github", "GitHub", 1));
+    let p = processor(all_on(), m);
+    assert_eq!(
+        p.process("Claude pushed it to Github. Ask claude.").text,
+        "Claude pushed it to GitHub. Ask claude."
     );
 }

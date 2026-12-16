@@ -4,7 +4,7 @@
 //! changes wait in the outbox and go on the next connection.
 
 use super::client::{ClientError, LinkClient};
-use super::discovery::DiscoveredMac;
+use super::discovery::{discover_target_on_port, DiscoveredMac, UDP_DISCOVERY_PORT};
 use super::model::{DeviceKind, Envelope, RecordKind};
 use super::store::{now_ms, ApplyResult, DeviceInfo, LinkedMac, SyncCounts};
 use super::wire::*;
@@ -14,6 +14,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+/// Minimum time between automatic background LAN rediscovery scans when the Mac
+/// is unreachable. Manual "Sync Now" bypasses this cooldown immediately.
+const REDISCOVERY_COOLDOWN: Duration = Duration::from_secs(15);
+/// Maximum time spent looking for a linked Mac's updated LAN IP or port.
+const REDISCOVERY_WAIT: Duration = Duration::from_secs(3);
+/// Maximum remembered LAN hosts per linked Mac (freshly discovered ones first).
+const MAX_STORED_HOSTS: usize = 8;
 
 /// What the Devices page shows.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -140,13 +148,30 @@ fn link(
         .into())
 }
 
+#[derive(Default)]
+struct WakeState {
+    send_nudged: bool,
+    receive_nudged: bool,
+    send_force_rediscover: bool,
+    receive_force_rediscover: bool,
+    /// Bumped on explicit "Sync Now" so both loops exit backoff immediately.
+    sync_now_seq: u64,
+    /// Bumped on link and unlink so loops pick up the new Mac.
+    generation: u64,
+}
+
 struct Shared {
     status: Mutex<LinkStatus>,
     wake: Condvar,
-    wake_flag: Mutex<bool>,
+    wake_state: Mutex<WakeState>,
     stop: AtomicBool,
-    /// Bumped on link and unlink so loops pick up the new Mac.
-    generation: Mutex<u64>,
+    /// True while the engine last saw the Mac as unreachable, so whichever loop
+    /// reconnects first wakes the other out of backoff immediately.
+    offline: AtomicBool,
+    /// Serializes automatic rediscovery across send/receive loops.
+    last_rediscovery: Mutex<Option<Instant>>,
+    udp_discovery_port: u16,
+    use_mdns: bool,
 }
 
 /// Runs sync in the background while this PC is linked.
@@ -168,6 +193,27 @@ impl LinkEngine {
         on_change: impl Fn(&ApplyResult) + Send + Sync + 'static,
         on_status: impl Fn(&LinkStatus) + Send + Sync + 'static,
     ) -> Self {
+        Self::start_with_discovery(
+            db_path,
+            device,
+            UDP_DISCOVERY_PORT,
+            true,
+            on_change,
+            on_status,
+        )
+    }
+
+    /// Test seam: starts the sync engine with a custom UDP discovery port (and
+    /// optional mDNS toggle) so integration tests can verify automatic port/IP
+    /// recovery without touching system ports.
+    pub fn start_with_discovery(
+        db_path: PathBuf,
+        device: DeviceInfo,
+        udp_discovery_port: u16,
+        use_mdns: bool,
+        on_change: impl Fn(&ApplyResult) + Send + Sync + 'static,
+        on_status: impl Fn(&LinkStatus) + Send + Sync + 'static,
+    ) -> Self {
         let engine = Self {
             db_path,
             device,
@@ -177,9 +223,12 @@ impl LinkEngine {
                     ..Default::default()
                 }),
                 wake: Condvar::new(),
-                wake_flag: Mutex::new(false),
+                wake_state: Mutex::new(WakeState::default()),
                 stop: AtomicBool::new(false),
-                generation: Mutex::new(0),
+                offline: AtomicBool::new(false),
+                last_rediscovery: Mutex::new(None),
+                udp_discovery_port,
+                use_mdns,
             }),
             on_change: Arc::new(on_change),
             on_status: Arc::new(on_status),
@@ -206,30 +255,89 @@ impl LinkEngine {
             .unwrap_or_default()
     }
 
-    /// Something changed here (or the user asked to sync now): send soon.
+    /// Something changed locally: wake the sender promptly.
     pub fn nudge(&self) {
-        if let Ok(mut flag) = self.shared.wake_flag.lock() {
-            *flag = true;
+        if let Ok(mut st) = self.shared.wake_state.lock() {
+            st.send_nudged = true;
         }
+        self.shared.wake.notify_all();
+    }
+
+    /// The user asked to sync now: wake BOTH push and pull loops immediately out
+    /// of any backoff, bypass rediscovery cooldown, and refresh the connection
+    /// even when no local changes are waiting.
+    pub fn sync_now(&self) {
+        if let Ok(mut last) = self.shared.last_rediscovery.lock() {
+            *last = None;
+        }
+        if let Ok(mut st) = self.shared.wake_state.lock() {
+            st.send_nudged = true;
+            st.receive_nudged = true;
+            st.send_force_rediscover = true;
+            st.receive_force_rediscover = true;
+            st.sync_now_seq += 1;
+        }
+        self.update(|s| {
+            if s.linked && matches!(s.state.as_str(), "offline" | "error") {
+                s.state = "syncing".into();
+                s.message = None;
+            }
+        });
         self.shared.wake.notify_all();
     }
 
     /// The link changed (linked or unlinked): start over with it.
     pub fn relinked(&self) {
-        if let Ok(mut g) = self.shared.generation.lock() {
-            *g += 1;
+        if let Ok(mut last) = self.shared.last_rediscovery.lock() {
+            *last = None;
+        }
+        if let Ok(mut st) = self.shared.wake_state.lock() {
+            st.generation += 1;
+            st.send_nudged = true;
+            st.receive_nudged = true;
         }
         self.refresh_status();
-        self.nudge();
+        self.shared.wake.notify_all();
     }
 
     pub fn stop(&self) {
         self.shared.stop.store(true, Ordering::SeqCst);
-        self.nudge();
+        self.shared.wake.notify_all();
     }
 
-    fn generation(&self) -> u64 {
-        self.shared.generation.lock().map(|g| *g).unwrap_or(0)
+    fn wake_other_after_recovery(&self, is_send: bool) {
+        if let Ok(mut st) = self.shared.wake_state.lock() {
+            if is_send {
+                st.receive_nudged = true;
+            } else {
+                st.send_nudged = true;
+            }
+        }
+        self.shared.wake.notify_all();
+    }
+
+    fn wake_counters(&self) -> (u64, u64) {
+        self.shared
+            .wake_state
+            .lock()
+            .map(|st| (st.generation, st.sync_now_seq))
+            .unwrap_or((0, 0))
+    }
+
+    fn take_send_force(&self) -> bool {
+        self.shared
+            .wake_state
+            .lock()
+            .map(|mut st| std::mem::take(&mut st.send_force_rediscover))
+            .unwrap_or(false)
+    }
+
+    fn take_receive_force(&self) -> bool {
+        self.shared
+            .wake_state
+            .lock()
+            .map(|mut st| std::mem::take(&mut st.receive_force_rediscover))
+            .unwrap_or(false)
     }
 
     fn open(&self) -> Option<Store> {
@@ -272,19 +380,40 @@ impl LinkEngine {
         });
     }
 
-    /// Waits up to `timeout` for a nudge (or a stop).
-    fn sleep(&self, timeout: Duration) {
-        let Ok(flag) = self.shared.wake_flag.lock() else {
+    /// Waits up to `timeout` for a send nudge, sync-now, relink, or stop.
+    fn sleep_send(&self, timeout: Duration, seen_gen: u64, seen_sync: u64) {
+        let Ok(st) = self.shared.wake_state.lock() else {
             return;
         };
-        let (mut flag, _) = self
+        let (mut st, _) = self
             .shared
             .wake
-            .wait_timeout_while(flag, timeout, |woken| {
-                !*woken && !self.shared.stop.load(Ordering::SeqCst)
+            .wait_timeout_while(st, timeout, |s| {
+                !s.send_nudged
+                    && s.generation == seen_gen
+                    && s.sync_now_seq == seen_sync
+                    && !self.shared.stop.load(Ordering::SeqCst)
             })
             .unwrap_or_else(|e| e.into_inner());
-        *flag = false;
+        st.send_nudged = false;
+    }
+
+    /// Waits up to `timeout` for a receive wake, sync-now, relink, or stop.
+    fn sleep_receive(&self, timeout: Duration, seen_gen: u64, seen_sync: u64) {
+        let Ok(st) = self.shared.wake_state.lock() else {
+            return;
+        };
+        let (mut st, _) = self
+            .shared
+            .wake
+            .wait_timeout_while(st, timeout, |s| {
+                !s.receive_nudged
+                    && s.generation == seen_gen
+                    && s.sync_now_seq == seen_sync
+                    && !self.shared.stop.load(Ordering::SeqCst)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        st.receive_nudged = false;
     }
 
     fn stopped(&self) -> bool {
@@ -305,43 +434,196 @@ impl LinkEngine {
         hosts
     }
 
+    /// Merges newly discovered LAN hosts ahead of previously known ones,
+    /// keeping `.local` and existing fallbacks within [`MAX_STORED_HOSTS`].
+    fn merge_discovered_hosts(discovered: &[String], existing: &[String]) -> Vec<String> {
+        let mut merged = Vec::new();
+        for h in discovered.iter().chain(existing.iter()) {
+            if !h.is_empty() && !merged.contains(h) {
+                merged.push(h.clone());
+                if merged.len() >= MAX_STORED_HOSTS {
+                    break;
+                }
+            }
+        }
+        merged
+    }
+
     /// Runs `call` against the first address that answers, remembering it.
+    /// If all cached addresses are unreachable, automatically rediscovers the
+    /// linked Mac on the LAN (verified by BOTH `mac_device_id` and pinned
+    /// public-key `fingerprint`) so a Mac restart onto a new port or a Wi-Fi
+    /// DHCP IP change heals itself without unlinking.
     fn with_mac<T>(
         &self,
         store: &Store,
         mac: &mut LinkedMac,
-        call: impl Fn(&LinkClient, &str) -> Result<T, ClientError>,
+        force_rediscover: bool,
+        is_send: bool,
+        call: impl Fn(&LinkClient, &str, u16) -> Result<T, ClientError>,
     ) -> Result<T, ClientError> {
         let client = LinkClient::new(
             &mac.fingerprint,
             Some(mac.token.clone()),
             &self.device.app_version,
         );
-        let mut last = None;
-        for host in Self::hosts(mac) {
-            match call(&client, &host) {
-                Ok(value) => {
-                    if mac.last_host.as_deref() != Some(host.as_str()) {
-                        mac.last_host = Some(host.clone());
-                        let _ = store.sync_save_linked_mac(mac);
+        let record_success =
+            |mac: &mut LinkedMac, host: &str, port: u16, new_hosts: Option<Vec<String>>| {
+                let mut changed = false;
+                if let Some(hosts) = new_hosts {
+                    if mac.hosts != hosts {
+                        mac.hosts = hosts;
+                        changed = true;
                     }
-                    let via_tailscale = mac.tailscale_name.as_deref() == Some(host.as_str())
-                        || host.starts_with("100.");
-                    self.update(|s| {
-                        s.host = Some(host.clone());
-                        s.via_tailscale = via_tailscale;
-                        s.last_sync_ms = Some(now_ms());
-                    });
+                }
+                if mac.port != port {
+                    mac.port = port;
+                    changed = true;
+                }
+                if mac.last_host.as_deref() != Some(host) {
+                    mac.last_host = Some(host.to_string());
+                    changed = true;
+                }
+                if changed {
+                    let _ = store.sync_save_linked_mac(mac);
+                }
+                let via_tailscale =
+                    mac.tailscale_name.as_deref() == Some(host) || host.starts_with("100.");
+                self.update(|s| {
+                    s.host = Some(host.to_string());
+                    s.via_tailscale = via_tailscale;
+                    s.last_sync_ms = Some(now_ms());
+                });
+                let was_offline = self.shared.offline.swap(false, Ordering::SeqCst);
+                if changed || was_offline {
+                    self.wake_other_after_recovery(is_send);
+                }
+            };
+
+        let initial_hosts = Self::hosts(mac);
+        let initial_port = mac.port;
+        let mut last = None;
+        for host in &initial_hosts {
+            match call(&client, host, initial_port) {
+                Ok(value) => {
+                    record_success(mac, host, initial_port, None);
                     return Ok(value);
                 }
-                Err(e) if e.is_unreachable() => last = Some(e),
+                Err(e) if e.is_unreachable() || matches!(e, ClientError::WrongKey(_)) => {
+                    last = Some(e);
+                }
                 Err(e) => return Err(e),
             }
         }
+
+        // Check if the other loop (send vs receive) just saved a fresh endpoint.
+        if let Ok(Some(fresh)) = store.sync_linked_mac() {
+            if fresh.mac_device_id == mac.mac_device_id
+                && fresh.fingerprint == mac.fingerprint
+                && (fresh.port != initial_port
+                    || fresh.hosts != mac.hosts
+                    || fresh.last_host != mac.last_host)
+            {
+                let fresh_hosts = Self::hosts(&fresh);
+                for host in &fresh_hosts {
+                    if fresh.port == initial_port && initial_hosts.contains(host) {
+                        continue;
+                    }
+                    match call(&client, host, fresh.port) {
+                        Ok(value) => {
+                            *mac = fresh;
+                            record_success(mac, host, mac.port, None);
+                            return Ok(value);
+                        }
+                        Err(e) if e.is_unreachable() || matches!(e, ClientError::WrongKey(_)) => {
+                            last = Some(e);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+
+        // Rediscover the Mac on the local network (UDP broadcast + unicast hint
+        // probes + Bonjour), strictly matching both device id and pinned key.
+        if let Some(found) = self.rediscover_mac(mac, force_rediscover) {
+            let merged_hosts = Self::merge_discovered_hosts(&found.hosts, &mac.hosts);
+            let mut try_hosts = found.hosts.clone();
+            for h in &merged_hosts {
+                if !try_hosts.contains(h) {
+                    try_hosts.push(h.clone());
+                }
+            }
+            for host in &try_hosts {
+                if found.port == initial_port && initial_hosts.contains(host) {
+                    continue;
+                }
+                match call(&client, host, found.port) {
+                    Ok(value) => {
+                        tracing::info!(
+                            "reconnected to linked Mac via rediscovery at {host}:{}",
+                            found.port
+                        );
+                        record_success(mac, host, found.port, Some(merged_hosts));
+                        return Ok(value);
+                    }
+                    Err(e) if e.is_unreachable() || matches!(e, ClientError::WrongKey(_)) => {
+                        last = Some(e);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        // Speculative fallback for older Macs or after a Mac returns to DEFAULT_PORT (47821).
+        // Ignore WrongKey here: another Mac or service on 47821 is not our linked Mac and
+        // should not turn an unreachable state into a terminal WrongKey error.
+        if initial_port != DEFAULT_PORT {
+            for host in &initial_hosts {
+                match call(&client, host, DEFAULT_PORT) {
+                    Ok(value) => {
+                        record_success(mac, host, DEFAULT_PORT, None);
+                        return Ok(value);
+                    }
+                    Err(ClientError::WrongKey(_)) => {}
+                    Err(e) if e.is_unreachable() => {
+                        if last.is_none() {
+                            last = Some(e);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
         Err(last.unwrap_or_else(|| ClientError::Unreachable("the Mac".into(), "no address".into())))
     }
 
+    fn rediscover_mac(&self, mac: &LinkedMac, force: bool) -> Option<DiscoveredMac> {
+        {
+            let Ok(mut last) = self.shared.last_rediscovery.lock() else {
+                return None;
+            };
+            if !force && last.is_some_and(|t| t.elapsed() < REDISCOVERY_COOLDOWN) {
+                return None;
+            }
+            *last = Some(Instant::now());
+        }
+        let hints = Self::hosts(mac);
+        discover_target_on_port(
+            self.shared.udp_discovery_port,
+            REDISCOVERY_WAIT,
+            &mac.mac_device_id,
+            &mac.fingerprint,
+            &hints,
+            self.shared.use_mdns,
+        )
+    }
+
     fn note_error(&self, error: &ClientError) {
+        if matches!(error, ClientError::Unreachable(..)) {
+            self.shared.offline.store(true, Ordering::SeqCst);
+        }
         let (state, message) = match error {
             ClientError::Unreachable(..) => (
                 "offline",
@@ -383,8 +665,15 @@ impl LinkEngine {
     fn send_loop(&self) {
         let mut backoff = 0usize;
         let mut last_device_check = Instant::now() - Duration::from_secs(3600);
+        let mut last_sync_seq = 0u64;
         while !self.stopped() {
-            let pause = match self.send_once(&mut last_device_check) {
+            let (generation, sync_seq) = self.wake_counters();
+            if sync_seq != last_sync_seq {
+                last_sync_seq = sync_seq;
+                backoff = 0;
+            }
+            let force_rediscover = self.take_send_force();
+            let pause = match self.send_once(&mut last_device_check, force_rediscover) {
                 Ok(true) => Duration::from_millis(50),
                 Ok(false) => {
                     backoff = 0;
@@ -400,12 +689,16 @@ impl LinkEngine {
                     }
                 }
             };
-            self.sleep(pause);
+            self.sleep_send(pause, generation, sync_seq);
         }
     }
 
     /// Sends one batch. `Ok(true)` when more are waiting.
-    fn send_once(&self, last_device_check: &mut Instant) -> Result<bool, ClientError> {
+    fn send_once(
+        &self,
+        last_device_check: &mut Instant,
+        force_rediscover: bool,
+    ) -> Result<bool, ClientError> {
         let Some(store) = self.open() else {
             return Ok(false);
         };
@@ -427,16 +720,21 @@ impl LinkEngine {
         let request = PushRequest {
             records: batch.iter().map(LinkRecord::from).collect(),
         };
-        let port = mac.port;
-        let answer: PushResponse = self.with_mac(&store, &mut mac, |client, host| {
-            client.post(
-                host,
-                port,
-                "/sync/v1/push",
-                &request,
-                Duration::from_secs(60),
-            )
-        })?;
+        let answer: PushResponse = self.with_mac(
+            &store,
+            &mut mac,
+            force_rediscover,
+            true,
+            |client, host, port| {
+                client.post(
+                    host,
+                    port,
+                    "/sync/v1/push",
+                    &request,
+                    Duration::from_secs(60),
+                )
+            },
+        )?;
         for accepted in &answer.accepted {
             let _ = store.sync_acknowledge(&accepted.record_name, &accepted.revision.revision());
         }
@@ -464,9 +762,17 @@ impl LinkEngine {
     fn receive_loop(&self) {
         let mut backoff = 0usize;
         let mut last_status = Instant::now() - Duration::from_secs(3600);
+        let mut last_sync_seq = 0u64;
         while !self.stopped() {
-            let generation = self.generation();
-            match self.receive_once(&mut last_status) {
+            let (generation, sync_seq) = self.wake_counters();
+            if sync_seq != last_sync_seq {
+                last_sync_seq = sync_seq;
+                backoff = 0;
+            }
+            let force_now = self.take_receive_force();
+            let was_offline =
+                self.shared.offline.load(Ordering::SeqCst) || self.status().state == "offline";
+            match self.receive_once(&mut last_status, force_now, was_offline) {
                 Ok(()) => backoff = 0,
                 Err(e) => {
                     self.note_error(&e);
@@ -476,30 +782,22 @@ impl LinkEngine {
                     } else {
                         [5, 15, 60, 300][backoff - 1]
                     };
-                    // Wait, unless the link changed meanwhile.
-                    let until = Instant::now() + Duration::from_secs(pause);
-                    while Instant::now() < until
-                        && !self.stopped()
-                        && self.generation() == generation
-                    {
-                        std::thread::sleep(Duration::from_millis(500));
-                    }
+                    self.sleep_receive(Duration::from_secs(pause), generation, sync_seq);
                 }
             }
             if !self.status().linked {
                 // Not linked: check again shortly (linking bumps the generation).
-                let started = Instant::now();
-                while started.elapsed() < Duration::from_secs(5)
-                    && self.generation() == generation
-                    && !self.stopped()
-                {
-                    std::thread::sleep(Duration::from_millis(250));
-                }
+                self.sleep_receive(Duration::from_secs(5), generation, sync_seq);
             }
         }
     }
 
-    fn receive_once(&self, last_status: &mut Instant) -> Result<(), ClientError> {
+    fn receive_once(
+        &self,
+        last_status: &mut Instant,
+        force_now: bool,
+        was_offline: bool,
+    ) -> Result<(), ClientError> {
         let Some(store) = self.open() else {
             std::thread::sleep(Duration::from_secs(2));
             return Ok(());
@@ -507,12 +805,12 @@ impl LinkEngine {
         let Some(mut mac) = store.sync_linked_mac().ok().flatten() else {
             return Ok(());
         };
-        if last_status.elapsed() > Duration::from_secs(60) {
+        if force_now || was_offline || last_status.elapsed() > Duration::from_secs(60) {
+            let status: StatusResponse =
+                self.with_mac(&store, &mut mac, force_now, false, |client, host, port| {
+                    client.get(host, port, "/link/v1/status", Duration::from_secs(10))
+                })?;
             *last_status = Instant::now();
-            let port = mac.port;
-            let status: StatusResponse = self.with_mac(&store, &mut mac, |client, host| {
-                client.get(host, port, "/link/v1/status", Duration::from_secs(10))
-            })?;
             if status.tailscale_name != mac.tailscale_name && status.tailscale_name.is_some() {
                 mac.tailscale_name = status.tailscale_name.clone();
                 let _ = store.sync_save_linked_mac(&mac);
@@ -522,14 +820,20 @@ impl LinkEngine {
                 s.mac_name = Some(status.name.clone());
                 s.tailscale_name = mac.tailscale_name.clone();
             });
+            // Clear "Waiting for the Mac" / "Syncing" immediately once the Mac
+            // answered instead of waiting out a 25 s long-poll.
+            self.note_ok(&store);
         }
+        let mut quick_catchup = force_now || was_offline;
         loop {
             let cursor = store.sync_cursor().unwrap_or_default();
-            let path = format!("/sync/v1/changes?since={cursor}&limit={MAXIMUM_BATCH}&wait=25");
-            let port = mac.port;
-            let page: ChangesResponse = self.with_mac(&store, &mut mac, |client, host| {
-                client.get(host, port, &path, Duration::from_secs(40))
-            })?;
+            let wait_secs = if quick_catchup { 0 } else { 25 };
+            let path =
+                format!("/sync/v1/changes?since={cursor}&limit={MAXIMUM_BATCH}&wait={wait_secs}");
+            let page: ChangesResponse =
+                self.with_mac(&store, &mut mac, force_now, false, |client, host, port| {
+                    client.get(host, port, &path, Duration::from_secs(40))
+                })?;
             let envelopes: Vec<Envelope> = page
                 .records
                 .iter()
@@ -547,6 +851,7 @@ impl LinkEngine {
             if !page.more || self.stopped() {
                 return Ok(());
             }
+            quick_catchup = true;
         }
     }
 }
