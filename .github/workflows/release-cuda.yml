@@ -143,16 +143,25 @@ jobs:
         run: npx tauri build --features cuda
 
       # Windows also merges the CUDA overlay config so the runtime DLLs get
-      # bundled and copied next to the exe on install.
+      # bundled and copied next to the exe on install. Strip any legacy `"//"`
+      # comment property from older tags so Tauri's strict schema accepts it.
       - name: Build CUDA bundles (Windows)
         if: matrix.platform == 'windows-latest'
         working-directory: app
+        shell: pwsh
         env:
           GGML_NATIVE: 'OFF'
           GGML_AVX512: 'OFF'
           CMAKE_CUDA_ARCHITECTURES: '86;89'
           NVCC_APPEND_FLAGS: '-allow-unsupported-compiler'
-        run: npx tauri build --features cuda -c src-tauri/tauri.cuda.conf.json
+        run: |
+          $cfgPath = 'src-tauri/tauri.cuda.conf.json'
+          $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json -AsHashtable
+          $cfg.Remove('//')
+          if (-not $cfg.ContainsKey('bundle')) { $cfg['bundle'] = @{} }
+          $cfg['bundle']['createUpdaterArtifacts'] = $false
+          $cfg | ConvertTo-Json -Depth 10 | Set-Content $cfgPath -Encoding utf8
+          npx tauri build --features cuda --bundles nsis -c $cfgPath
 
       # Rename each bundle with a `-cuda` suffix (so it never collides with the
       # CPU release assets) and upload it to the existing release for the tag.
