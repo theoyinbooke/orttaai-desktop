@@ -32,7 +32,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJson(inputs.platform == 'windows' && '["windows-latest"]' || inputs.platform == 'linux' && '["ubuntu-22.04"]' || '["ubuntu-22.04","windows-latest"]') }}
+        # Pin Windows to windows-2022 (Visual Studio 2022 / MSVC 14.4x): windows-latest
+        # ships VS 18 (MSVC 14.52), whose STL headers crash CUDA 12.5's cudafe++ with
+        # 0xC0000005. CUDA 12.5 keeps broad RTX 30/40 driver compatibility across OSes.
+        platform: ${{ fromJson(inputs.platform == 'windows' && '["windows-2022"]' || inputs.platform == 'linux' && '["ubuntu-22.04"]' || '["ubuntu-22.04","windows-2022"]') }}
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -40,7 +43,7 @@ jobs:
           ref: ${{ inputs.tag }}
 
       - name: Install Linux deps
-        if: matrix.platform == 'ubuntu-22.04'
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -64,7 +67,7 @@ jobs:
       # with "No CUDA toolset found". Copy the integration into every VS
       # BuildCustomizations dir so the MSBuild generator can find it.
       - name: Register CUDA with Visual Studio (Windows)
-        if: matrix.platform == 'windows-latest'
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $src = Join-Path $env:CUDA_PATH 'extras\visual_studio_integration\MSBuildExtensions'
@@ -112,7 +115,7 @@ jobs:
       # user's machine. Stage them from the toolkit; tauri.cuda.conf.json bundles
       # them and the NSIS hook copies them next to the exe on install.
       - name: Stage CUDA runtime DLLs (Windows)
-        if: matrix.platform == 'windows-latest'
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $dst = 'app/src-tauri/cuda-runtime'
@@ -129,7 +132,7 @@ jobs:
           if ($copied -lt 3) { throw "Expected cudart/cublas/cublasLt DLLs in $bin, staged only $copied" }
 
       - name: Build CUDA bundles (Linux)
-        if: matrix.platform == 'ubuntu-22.04'
+        if: runner.os == 'Linux'
         working-directory: app
         env:
           # Portable CPU fallback paths in the same binary (see release.yml).
@@ -152,7 +155,7 @@ jobs:
       # bundled and copied next to the exe on install. Strip any legacy `"//"`
       # comment property from older tags so Tauri's strict schema accepts it.
       - name: Build CUDA bundles (Windows)
-        if: matrix.platform == 'windows-latest'
+        if: runner.os == 'Windows'
         working-directory: app
         shell: pwsh
         env:
@@ -172,7 +175,7 @@ jobs:
       # Rename each bundle with a `-cuda` suffix (so it never collides with the
       # CPU release assets) and upload it to the existing release for the tag.
       - name: Upload CUDA assets (Linux)
-        if: matrix.platform == 'ubuntu-22.04'
+        if: runner.os == 'Linux'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
@@ -188,7 +191,7 @@ jobs:
           done
 
       - name: Upload CUDA assets (Windows)
-        if: matrix.platform == 'windows-latest'
+        if: runner.os == 'Windows'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
