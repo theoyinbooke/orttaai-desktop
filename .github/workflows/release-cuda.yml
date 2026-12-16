@@ -140,7 +140,13 @@ jobs:
           # bundles locally (a fast multi-core box) is the recommended path — see
           # docs/performance.md; CI CUDA is impractically slow on standard runners.
           CMAKE_CUDA_ARCHITECTURES: '86;89'
-        run: npx tauri build --features cuda
+          # Prevent linuxdeploy's bundled strip from failing on CUDA fatbin / modern ELF sections.
+          NO_STRIP: 'true'
+        run: |
+          export LD_LIBRARY_PATH="${CUDA_PATH:-/usr/local/cuda}/lib64:${LD_LIBRARY_PATH:-}"
+          npx tauri build --features cuda --bundles deb,rpm -c '{"bundle":{"createUpdaterArtifacts":false}}'
+          npx tauri build --features cuda --bundles appimage --verbose -c '{"bundle":{"createUpdaterArtifacts":false}}' || \
+            echo "::warning::AppImage bundling failed (deb and rpm succeeded and will still be uploaded)"
 
       # Windows also merges the CUDA overlay config so the runtime DLLs get
       # bundled and copied next to the exe on install. Strip any legacy `"//"`
