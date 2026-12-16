@@ -1,0 +1,300 @@
+name: _build-cuda
+
+# Reusable NVIDIA CUDA build workflow shared by `release.yml` (runs at T=0 in
+# parallel with CPU/ARM64 builds) and `release-cuda.yml` (manual re-runs).
+#
+# CUDA builds are intentionally NOT added to `latest.json` — the auto-updater
+# stays on the portable CPU build while NVIDIA users download `-cuda` bundles.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Git ref to check out (tag or commit SHA)'
+        required: true
+        type: string
+      platform:
+        description: 'Platforms to build (all, linux, or windows)'
+        required: false
+        default: all
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  cuda-linux:
+    if: inputs.platform == 'all' || inputs.platform == 'linux'
+    runs-on: ubuntu-22.04
+    # Pre-baked CUDA 12.5.1 devel image skips the ~10-minute runtime toolkit
+    # download & installer completely.
+    container:
+      image: nvidia/cuda:12.5.1-devel-ubuntu22.04
+    steps:
+      # Install git/curl/tar + build/Tauri/bundle deps BEFORE checkout & setup
+      # actions so every downstream action has a full toolchain inside the container.
+      - name: Install Linux deps + Ninja
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git wget file xz-utils \
+            build-essential pkg-config cmake ninja-build clang libclang-dev libssl-dev \
+            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
+            libgtk-3-dev libasound2-dev libxdo-dev \
+            rpm fakeroot dpkg-dev xdg-utils desktop-file-utils libfuse2 squashfs-tools
+          echo "CMAKE_GENERATOR=Ninja" >> "$GITHUB_ENV"
+          echo "CUDA_PATH=/usr/local/cuda" >> "$GITHUB_ENV"
+          nvcc --version
+          test -f /usr/local/cuda/lib64/stubs/libcuda.so
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Install rustup (container image has no preinstalled rustup)
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain none --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Setup sccache (C/C++/CUDA object cache)
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Enable sccache for CMake C/C++/CUDA builds
+        run: |
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "CMAKE_C_COMPILER_LAUNCHER=sccache" >> "$GITHUB_ENV"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache" >> "$GITHUB_ENV"
+          echo "CMAKE_CUDA_COMPILER_LAUNCHER=sccache" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # `shared-key: cuda` matches the warm `v0-rust-cuda-Linux-x64-*` cache on
+      # `refs/heads/main`, avoiding full ggml-cuda recompilation whenever Cargo.lock
+      # and rustc are unchanged.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri -> target
+          shared-key: cuda
+
+      - name: Install frontend dependencies
+        working-directory: app
+        run: npm ci
+
+      - name: Build CUDA bundles (Linux)
+        working-directory: app
+        env:
+          # Portable CPU fallback paths in the same binary (see release.yml).
+          GGML_NATIVE: 'OFF'
+          GGML_AVX512: 'OFF'
+          # Ampere (86) + Ada (89) covers RTX 30/40 without exploding compile time.
+          CMAKE_CUDA_ARCHITECTURES: '86;89'
+          # Prevent linuxdeploy's bundled strip from failing on CUDA fatbin sections.
+          NO_STRIP: 'true'
+          # Inside Docker without /dev/fuse, extract linuxdeploy/appimagetool directly.
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: |
+          export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+          npx tauri build --features cuda --bundles deb,rpm -c '{"bundle":{"createUpdaterArtifacts":false}}'
+          npx tauri build --features cuda --bundles appimage --verbose -c '{"bundle":{"createUpdaterArtifacts":false}}' || \
+            echo "::warning::AppImage bundling failed (deb and rpm succeeded and will still be uploaded)"
+
+      - name: Stage Linux CUDA bundles
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p cuda-staging
+          for f in app/src-tauri/target/release/bundle/appimage/*.AppImage \
+                   app/src-tauri/target/release/bundle/deb/*.deb \
+                   app/src-tauri/target/release/bundle/rpm/*.rpm; do
+            base="$(basename "$f")"
+            cuda="${base%.*}-cuda.${base##*.}"
+            cp "$f" "cuda-staging/$cuda"
+          done
+          ls -la cuda-staging/
+          test -n "$(ls -A cuda-staging/)"
+
+      - name: Upload Linux CUDA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuda-bundle-linux
+          path: cuda-staging/*-cuda.*
+          if-no-files-found: error
+          retention-days: 1
+
+  cuda-windows:
+    if: inputs.platform == 'all' || inputs.platform == 'windows'
+    # Pin Windows to windows-2022 (Visual Studio 2022 / MSVC 14.4x): windows-latest
+    # ships VS 18 (MSVC 14.52), whose STL headers crash CUDA 12.5's cudafe++ with
+    # 0xC0000005. CUDA 12.5 keeps broad RTX 30/40 driver compatibility.
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      # Network installer with minimal sub-packages downloads only ~300 MB (nvcc,
+      # cudart, cublas, cublas_dev, thrust/CUB) instead of the 3.2 GB full toolkit.
+      - name: Install CUDA Toolkit (minimal network sub-packages)
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '12.5.1'
+          method: network
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust"]'
+
+      - name: Setup x64 MSVC environment (Windows)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      # Inline Ninja + MSVC compiler pinning so this workflow also works when
+      # rebuilding historical tags that predate scripts/windows-ninja-env.ps1.
+      # Using Ninja invokes nvcc.exe and cl.exe directly in parallel across all
+      # cores without slow MSBuild or Visual Studio BuildCustomizations hacks.
+      - name: Configure MSVC + Ninja + verify CUDA toolkit (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cl = Get-Command cl.exe -ErrorAction Stop
+          $nvcc = Get-Command nvcc.exe -ErrorAction Stop
+          Write-Host "Using cl.exe: $($cl.Source)"
+          Write-Host "Using nvcc.exe: $($nvcc.Source)"
+
+          $ninja = Get-Command ninja -ErrorAction SilentlyContinue
+          if (-not $ninja) {
+            $candidates = @(
+              Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\*\*\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe' -ErrorAction SilentlyContinue
+              Get-ChildItem 'C:\Program Files (x86)\Microsoft Visual Studio\*\*\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe' -ErrorAction SilentlyContinue
+            )
+            if ($candidates) {
+              $ninjaDir = $candidates[0].DirectoryName
+              $env:PATH = "$ninjaDir;$env:PATH"
+              $ninjaDir | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+              $ninja = Get-Command ninja -ErrorAction SilentlyContinue
+            }
+          }
+          if (-not $ninja) {
+            winget install -e --id Ninja-build.Ninja --accept-source-agreements --accept-package-agreements --silent
+            $env:PATH = [System.Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path', 'User')
+            $ninja = Get-Command ninja -ErrorAction Stop
+            (Split-Path $ninja.Source) | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          }
+          Write-Host "Using ninja: $($ninja.Source)"
+
+          # Sanity-check minimal sub-package files before spending minutes building Rust.
+          foreach ($rel in 'lib\x64\cuda.lib','lib\x64\cudart.lib','lib\x64\cublas.lib','lib\x64\cublasLt.lib','include\cub\cub.cuh','include\cublas_v2.h') {
+            $p = Join-Path $env:CUDA_PATH $rel
+            if (-not (Test-Path $p)) { throw "Missing required CUDA file: $p" }
+          }
+
+          @(
+            'CMAKE_GENERATOR=Ninja'
+            'CMAKE_C_COMPILER=cl'
+            'CMAKE_CXX_COMPILER=cl'
+          ) | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Static C runtime for native libs (Windows)
+        shell: pwsh
+        run: |
+          . ./scripts/windows-crt-env.ps1
+          Get-ChildItem env:CMAKE_* | ForEach-Object { "$($_.Name)=$($_.Value)" } | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Setup sccache (C/C++ object cache)
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      # Wrap C/C++ with sccache, leaving nvcc direct under Ninja on Windows to
+      # avoid Windows nvcc+sccache+Ninja response-file/pipe contention while still
+      # getting full parallel Ninja CUDA compiles + Swatinem/rust-cache ggml-cuda hits.
+      - name: Enable sccache for CMake C/C++ builds
+        shell: bash
+        run: |
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "CMAKE_C_COMPILER_LAUNCHER=sccache" >> "$GITHUB_ENV"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # `shared-key: cuda` matches the warm `v0-rust-cuda-Windows_NT-x64-*` cache on
+      # `refs/heads/main`.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri -> target
+          shared-key: cuda
+
+      - name: Install frontend dependencies
+        working-directory: app
+        run: npm ci
+
+      # whisper.cpp's CUDA backend imports cudart/cublas/cublasLt at load time, so
+      # these DLLs must ship next to the exe (staged into cuda-runtime and copied by
+      # the NSIS post-install hook).
+      - name: Stage CUDA runtime DLLs (Windows)
+        shell: pwsh
+        run: |
+          $dst = 'app/src-tauri/cuda-runtime'
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          $bin = Join-Path $env:CUDA_PATH 'bin'
+          $copied = 0
+          foreach ($pat in 'cudart64_*.dll','cublas64_*.dll','cublasLt64_*.dll') {
+            Get-ChildItem (Join-Path $bin $pat) -ErrorAction SilentlyContinue | ForEach-Object {
+              Copy-Item $_.FullName $dst -Force
+              Write-Host "Staged $($_.Name)"
+              $copied++
+            }
+          }
+          if ($copied -lt 3) { throw "Expected cudart/cublas/cublasLt DLLs in $bin, staged only $copied" }
+
+      - name: Build CUDA bundles (Windows)
+        working-directory: app
+        shell: pwsh
+        env:
+          GGML_NATIVE: 'OFF'
+          GGML_AVX512: 'OFF'
+          CMAKE_CUDA_ARCHITECTURES: '86;89'
+          NVCC_APPEND_FLAGS: '-allow-unsupported-compiler'
+        run: |
+          $cfgPath = 'src-tauri/tauri.cuda.conf.json'
+          $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json -AsHashtable
+          $cfg.Remove('//')
+          if (-not $cfg.ContainsKey('bundle')) { $cfg['bundle'] = @{} }
+          $cfg['bundle']['createUpdaterArtifacts'] = $false
+          $cfg | ConvertTo-Json -Depth 10 | Set-Content $cfgPath -Encoding utf8
+          npx tauri build --features cuda --bundles nsis -c $cfgPath
+
+      # Only the NSIS installer is shipped for CUDA: its post-install hook copies
+      # the runtime DLLs next to the exe (WiX/MSI has no equivalent hook here).
+      - name: Stage Windows CUDA bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p cuda-staging
+          for f in app/src-tauri/target/release/bundle/nsis/*.exe; do
+            base="$(basename "$f")"
+            cuda="${base%.*}-cuda.${base##*.}"
+            cp "$f" "cuda-staging/$cuda"
+          done
+          ls -la cuda-staging/
+          test -n "$(ls -A cuda-staging/)"
+
+      - name: Upload Windows CUDA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuda-bundle-windows
+          path: cuda-staging/*-cuda.*
+          if-no-files-found: error
+          retention-days: 1

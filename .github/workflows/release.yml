@@ -1,45 +1,115 @@
 name: release
 
-# Cut a release by pushing a tag, e.g.  git tag v0.1.0 && git push origin v0.1.0
-# (bump `version` in app/src-tauri/tauri.conf.json to match first).
+# Cut a release by pushing a tag (e.g. `git tag v1.27.0 && git push origin v1.27.0`)
+# OR by dispatching this workflow on `main` with `tag: v1.27.0` (which also refreshes
+# the `refs/heads/main` Rust + sccache caches so future tag pushes get warm hits).
+#
+# Architecture:
+#   1. `resolve-release` validates tag <-> app/src-tauri/tauri.conf.json version.
+#   2. `build-tauri` builds Windows ARM64, Linux x64, and Windows x64 IN PARALLEL
+#      (no `max-parallel: 1`), signing locally and uploading bundles + `.sig` as
+#      workflow artifacts instead of racing on a shared GitHub Release `latest.json`.
+#   3. `build-cuda` starts AT THE SAME TIME (T=0) via `_build-cuda.yml` (Linux pre-baked
+#      CUDA container + Windows minimal CUDA network sub-packages + Ninja).
+#   4. `publish-release` runs as soon as `build-tauri` finishes (never blocked by CUDA),
+#      merges `latest.json` deterministically via `scripts/merge-latest-json.mjs`,
+#      applies `docs/releases/<version>.md` as release notes, and publishes atomically.
+#   5. `attach-cuda` uploads completed `*-cuda.*` installers onto that release.
 on:
   push:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build & publish (e.g. v1.27.0). Defaults to v<tauri.conf.json version>.'
+        required: false
+        type: string
+      include_cuda:
+        description: 'Also build and attach NVIDIA CUDA installers in parallel'
+        required: false
+        default: true
+        type: boolean
 
 jobs:
-  publish-tauri:
-    permissions:
-      contents: write
+  resolve-release:
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      ref: ${{ steps.meta.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref }}
+
+      - name: Resolve and validate release metadata
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          GITHUB_SHA_FULL: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          CONF_VERSION="$(node -p "JSON.parse(require('fs').readFileSync('app/src-tauri/tauri.conf.json','utf8')).version")"
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$REF_NAME"
+            CHECKOUT_REF="$GITHUB_REF_FULL"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+            CHECKOUT_REF="$INPUT_TAG"
+          else
+            TAG="v${CONF_VERSION}"
+            CHECKOUT_REF="$GITHUB_SHA_FULL"
+          fi
+
+          VERSION="${TAG#v}"
+          if [ "$CONF_VERSION" != "$VERSION" ]; then
+            echo "::error::Tag ${TAG} expects version ${VERSION}, but app/src-tauri/tauri.conf.json has ${CONF_VERSION}."
+            exit 1
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "ref=${CHECKOUT_REF}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: tag=${TAG} version=${VERSION} ref=${CHECKOUT_REF}"
+
+  build-tauri:
+    needs: resolve-release
     strategy:
       fail-fast: false
-      # Serialize the platforms. Each tauri-action run does a read-modify-write of
-      # the SHARED `latest.json` on the release (it merges its platform entry into
-      # whatever is already there). Run in parallel and the two legs race — the
-      # last writer wins and clobbers the other platform's entry, leaving the
-      # updater unable to update half your users. Sequential = same total CI
-      # minutes, correct merge. (Builds into a DRAFT; `publish-release` flips it.)
-      max-parallel: 1
       matrix:
         include:
-          - platform: windows-11-arm # arm64 nsis (.exe)
+          - name: windows-arm64
+            platform: windows-11-arm
             args: '--target aarch64-pc-windows-msvc --bundles nsis'
-          - platform: ubuntu-22.04 # deb / rpm / AppImage
+            bundle_dir: app/src-tauri/target/aarch64-pc-windows-msvc/release/bundle
+          - name: linux-x64
+            platform: ubuntu-22.04
             args: ''
-          - platform: windows-latest # x64 nsis (.exe) / msi
+            bundle_dir: app/src-tauri/target/release/bundle
+          - name: windows-x64
+            platform: windows-latest
             args: ''
+            bundle_dir: app/src-tauri/target/release/bundle
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-release.outputs.ref }}
 
-      - name: Install Linux deps
+      - name: Install Linux deps + Ninja
         if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            ninja-build \
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
             libgtk-3-dev libasound2-dev libxdo-dev
+          echo "CMAKE_GENERATOR=Ninja" >> "$GITHUB_ENV"
 
       - name: Setup ARM64 MSVC environment (Windows ARM64)
         if: matrix.platform == 'windows-11-arm'
@@ -52,12 +122,33 @@ jobs:
         shell: pwsh
         run: ./scripts/windows-arm64-env.ps1
 
+      - name: Setup x64 MSVC environment (Windows x64)
+        if: matrix.platform == 'windows-latest'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure MSVC + Ninja for whisper.cpp (Windows x64)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: ./scripts/windows-ninja-env.ps1
+
       - name: Static C runtime for native libs (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           . ./scripts/windows-crt-env.ps1
           Get-ChildItem env:CMAKE_* | ForEach-Object { "$($_.Name)=$($_.Value)" } | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Setup sccache (C/C++ object cache)
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Enable sccache for CMake C/C++ builds
+        shell: bash
+        run: |
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "CMAKE_C_COMPILER_LAUNCHER=sccache" >> "$GITHUB_ENV"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache" >> "$GITHUB_ENV"
 
       - uses: actions/setup-node@v4
         with:
@@ -71,75 +162,177 @@ jobs:
         if: matrix.platform == 'windows-11-arm'
         run: rustup target add aarch64-pc-windows-msvc
 
-      - uses: swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2
         with:
           workspaces: app/src-tauri -> target
+          shared-key: release-tauri
 
       - name: Install frontend dependencies
         working-directory: app
         run: npm ci
 
-      - uses: tauri-apps/tauri-action@v0
-        id: tauri
+      - name: Build and sign Tauri bundles
+        working-directory: app
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Updater signing — set these repo secrets (see README › Releases).
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           # CRITICAL: build whisper.cpp/ggml for a PORTABLE CPU baseline.
           # ggml defaults to GGML_NATIVE=ON → `-march=native`, which bakes in the
-          # BUILD machine's full ISA. GitHub's runners are AVX512-capable Xeons, so
-          # the default release SIGILLs (illegal instruction) on the many consumer
-          # CPUs without AVX512 (e.g. 12th/13th-gen Intel Core, AMD Zen<4 mobile).
-          # GGML_NATIVE=OFF → AVX2 + FMA + F16C + BMI2, no AVX512: fast and portable.
-          # GGML_AVX512=OFF is redundant (already the ggml default) but pins intent
-          # against future ggml default changes. whisper-rs-sys/build.rs forwards
-          # GGML_*/CMAKE_* env vars to CMake. See docs/performance.md.
+          # BUILD machine's full ISA (AVX512 on GitHub Xeons -> SIGILL on consumer
+          # CPUs without AVX512). GGML_NATIVE=OFF -> AVX2 + FMA + F16C + BMI2.
           GGML_NATIVE: 'OFF'
           GGML_AVX512: 'OFF'
-        with:
-          projectPath: ./app
-          tagName: ${{ github.ref_name }}
-          releaseName: 'Orttaai ${{ github.ref_name }}'
-          releaseBody: 'Download the installer for your platform below.'
-          # Build every platform into a DRAFT release. The `/releases/latest/...`
-          # updater endpoint only resolves to a PUBLISHED release, so the app never
-          # sees a half-built release (or a raced latest.json) mid-run. The
-          # `publish-release` job flips the draft to published once all platforms
-          # have uploaded and latest.json holds every platform.
-          releaseDraft: true
-          prerelease: false
-          args: ${{ matrix.args }}
+        run: npx tauri build ${{ matrix.args }}
 
-  # Publish the drafted release atomically, only after the whole matrix finished
-  # uploading installers + the merged latest.json. This is what makes the release
-  # become "latest" for the auto-updater.
+      - name: Stage release bundles and signatures
+        shell: bash
+        env:
+          BUNDLE_DIR: ${{ matrix.bundle_dir }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p release-staging
+          for f in \
+            "$BUNDLE_DIR"/nsis/*.exe "$BUNDLE_DIR"/nsis/*.exe.sig \
+            "$BUNDLE_DIR"/msi/*.msi "$BUNDLE_DIR"/msi/*.msi.sig \
+            "$BUNDLE_DIR"/appimage/*.AppImage "$BUNDLE_DIR"/appimage/*.AppImage.sig \
+            "$BUNDLE_DIR"/deb/*.deb "$BUNDLE_DIR"/deb/*.deb.sig \
+            "$BUNDLE_DIR"/rpm/*.rpm "$BUNDLE_DIR"/rpm/*.rpm.sig; do
+            cp "$f" release-staging/
+          done
+          ls -la release-staging/
+          test -n "$(ls -A release-staging/)"
+
+      - name: Upload platform bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.name }}
+          path: release-staging/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Start CUDA builds in parallel at T=0 right after resolve-release.
+  # Decoupled from `publish-release` so a CUDA hitch never holds up the main
+  # auto-updater release.
+  build-cuda:
+    needs: resolve-release
+    if: github.event_name != 'workflow_dispatch' || inputs.include_cuda != false
+    permissions:
+      contents: read
+    uses: ./.github/workflows/_build-cuda.yml
+    with:
+      ref: ${{ needs.resolve-release.outputs.ref }}
+      platform: all
+
+  # Merge latest.json deterministically from all three platforms and publish
+  # the GitHub release atomically (draft -> upload -> publish) so `/releases/latest`
+  # never exposes a half-uploaded release or a raced latest.json.
   publish-release:
-    needs: publish-tauri
+    needs: [resolve-release, build-tauri]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
-      - uses: actions/github-script@v7
+      - uses: actions/checkout@v4
         with:
-          script: |
-            const tag = context.ref.replace('refs/tags/', '');
-            // NB: getReleaseByTag returns only PUBLISHED releases, so list and
-            // match the draft by tag_name instead.
-            const releases = await github.paginate(github.rest.repos.listReleases, {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              per_page: 100,
-            });
-            const release = releases.find((r) => r.tag_name === tag);
-            if (!release) {
-              core.setFailed(`No release found for tag ${tag}`);
-              return;
-            }
-            await github.rest.repos.updateRelease({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              release_id: release.id,
-              draft: false,
-              prerelease: false,
-            });
+          ref: ${{ needs.resolve-release.outputs.ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Download all platform bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bundle-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate deterministic latest.json
+        env:
+          TAG: ${{ needs.resolve-release.outputs.tag }}
+          VERSION: ${{ needs.resolve-release.outputs.version }}
+        run: |
+          node scripts/merge-latest-json.mjs \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --artifacts-dir dist \
+            --notes-file "docs/releases/${VERSION}.md" \
+            --output dist/latest.json
+          ls -la dist/
+
+      - name: Publish GitHub release atomically
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve-release.outputs.tag }}
+          VERSION: ${{ needs.resolve-release.outputs.version }}
+          TARGET_REF: ${{ needs.resolve-release.outputs.ref }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="docs/releases/${VERSION}.md"
+          if [ ! -f "$NOTES_FILE" ]; then
+            NOTES_FILE="/tmp/release-notes.md"
+            printf 'Download the installer for your platform below.\n' > "$NOTES_FILE"
+          fi
+
+          EXISTING="$(gh release list --limit 100 --json tagName --jq '.[] | select(.tagName == env.TAG) | .tagName' || true)"
+          if [ -n "$EXISTING" ]; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" \
+              --draft=false \
+              --prerelease=false \
+              --latest \
+              --title "Orttaai $TAG" \
+              --notes-file "$NOTES_FILE"
+          else
+            CREATE_ARGS=(
+              "$TAG" dist/*
+              --draft
+              --title "Orttaai $TAG"
+              --notes-file "$NOTES_FILE"
+            )
+            if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1; then
+              CREATE_ARGS+=(--target "$TARGET_REF")
+            fi
+            gh release create "${CREATE_ARGS[@]}"
+            gh release edit "$TAG" --draft=false --prerelease=false --latest
+          fi
+
+  # Attach completed CUDA bundles to the already-published release.
+  attach-cuda:
+    needs: [resolve-release, publish-release, build-cuda]
+    if: always() && needs.publish-release.result == 'success' && (needs.build-cuda.result == 'success' || needs.build-cuda.result == 'failure')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download available CUDA bundles
+        id: dl
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cuda-bundle-*
+          path: cuda-dist
+          merge-multiple: true
+
+      - name: Upload CUDA assets to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve-release.outputs.tag }}
+          CUDA_RESULT: ${{ needs.build-cuda.result }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(cuda-dist/*-cuda.*)
+          if [ "${#files[@]}" -gt 0 ]; then
+            ls -la "${files[@]}"
+            gh release upload "$TAG" "${files[@]}" --clobber
+          else
+            echo "::warning::No CUDA bundles were produced for ${TAG}."
+          fi
+          if [ "$CUDA_RESULT" != "success" ]; then
+            echo "::warning::One or more CUDA builds failed (${CUDA_RESULT}); any completed CUDA assets were attached. Re-run release-cuda.yml once fixed."
+          fi

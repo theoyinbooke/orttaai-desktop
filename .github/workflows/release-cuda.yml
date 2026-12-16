@@ -1,24 +1,21 @@
 name: release-cuda
 
-# GPU (CUDA, NVIDIA) builds are slow and heavyweight, so they are DECOUPLED from
-# the main CPU release (release.yml): run this manually after the CPU release for
-# a tag is published. It builds `--features cuda` and uploads `*-cuda.*` assets to
-# that existing release.
+# Manual NVIDIA CUDA build/re-upload workflow for an already-published release tag.
+# Normal releases cut via `release.yml` already build and attach CUDA in parallel
+# at T=0; keep this workflow for one-off platform retries or backfilling older tags.
 #
-# CUDA builds are intentionally NOT added to the updater's latest.json — the
-# auto-updater stays on the portable CPU build (runs everywhere); NVIDIA users
-# grab the `-cuda` download manually. The build only needs the CUDA toolkit, not
-# a GPU/driver (that's a runtime requirement on the user's machine).
+# Both workflows share `_build-cuda.yml` (pre-baked Linux CUDA container + Windows
+# minimal CUDA network sub-packages + Ninja + sccache + shared `cuda` Rust cache).
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Published release tag to attach CUDA builds to (e.g. v0.2.1)'
+        description: 'Published release tag to attach CUDA builds to (e.g. v1.26.0)'
         required: true
       platform:
         description: 'Platforms to build (all, windows, or linux)'
         required: false
-        default: 'all'
+        default: all
         type: choice
         options:
           - all
@@ -26,185 +23,47 @@ on:
           - linux
 
 jobs:
-  cuda:
+  build-cuda:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/_build-cuda.yml
+    with:
+      ref: ${{ inputs.tag }}
+      platform: ${{ inputs.platform }}
+
+  upload-cuda:
+    needs: build-cuda
+    if: always() && (needs.build-cuda.result == 'success' || needs.build-cuda.result == 'failure')
+    runs-on: ubuntu-22.04
     permissions:
       contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        # Pin Windows to windows-2022 (Visual Studio 2022 / MSVC 14.4x): windows-latest
-        # ships VS 18 (MSVC 14.52), whose STL headers crash CUDA 12.5's cudafe++ with
-        # 0xC0000005. CUDA 12.5 keeps broad RTX 30/40 driver compatibility across OSes.
-        platform: ${{ fromJson(inputs.platform == 'windows' && '["windows-2022"]' || inputs.platform == 'linux' && '["ubuntu-22.04"]' || '["ubuntu-22.04","windows-2022"]') }}
-    runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Download available CUDA bundles
+        continue-on-error: true
+        uses: actions/download-artifact@v4
         with:
-          ref: ${{ inputs.tag }}
+          pattern: cuda-bundle-*
+          path: cuda-dist
+          merge-multiple: true
 
-      - name: Install Linux deps
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
-            libgtk-3-dev libasound2-dev libxdo-dev
-
-      # nvcc + CUDA libs to compile ggml-cuda. No GPU/driver needed to build.
-      # Use the FULL local toolkit installer — reliable cross-platform. On Linux
-      # `--toolkit` installs the toolkit only (skips the driver; CI has no GPU).
-      # (A network install with hand-picked sub-packages failed because cuBLAS
-      # ships as libcublas-*, not cuda-cublas-*, so the apt names didn't resolve.)
-      - name: Install CUDA Toolkit
-        uses: Jimver/cuda-toolkit@v0.2.19
-        with:
-          cuda: '12.5.1'
-          method: local
-          linux-local-args: '["--toolkit"]'
-
-      # The silent CUDA install on CI often doesn't register its MSBuild
-      # integration with Visual Studio, so CMake's `enable_language(CUDA)` fails
-      # with "No CUDA toolset found". Copy the integration into every VS
-      # BuildCustomizations dir so the MSBuild generator can find it.
-      - name: Register CUDA with Visual Studio (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $src = Join-Path $env:CUDA_PATH 'extras\visual_studio_integration\MSBuildExtensions'
-          if (-not (Test-Path $src)) { throw "CUDA VS integration not found at $src" }
-          $roots = @()
-          $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
-          if (Test-Path $vswhere) {
-            $roots += & $vswhere -all -products * -property installationPath 2>$null
-          }
-          $roots += Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\*\*' -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
-          $roots += Get-ChildItem 'C:\Program Files (x86)\Microsoft Visual Studio\*\*' -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
-          $dests = $roots | Where-Object { $_ } | Sort-Object -Unique | ForEach-Object {
-            Get-ChildItem (Join-Path $_ 'MSBuild\Microsoft\VC\*\BuildCustomizations') -Directory -ErrorAction SilentlyContinue
-          }
-          if (-not $dests) { throw "No VS BuildCustomizations directory found under: $($roots -join ', ')" }
-          foreach ($d in $dests) {
-            Copy-Item "$src\*" $d.FullName -Force
-            Write-Host "Registered CUDA -> $($d.FullName)"
-          }
-
-      - name: Static C runtime for native libs (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          . ./scripts/windows-crt-env.ps1
-          Get-ChildItem env:CMAKE_* | ForEach-Object { "$($_.Name)=$($_.Value)" } | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-          cache-dependency-path: app/package-lock.json
-
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: app/src-tauri -> target
-
-      - name: Install frontend dependencies
-        working-directory: app
-        run: npm ci
-
-      # whisper.cpp's CUDA backend imports cudart/cublas/cublasLt at load time, so
-      # these DLLs must ship in the exe's directory or the app won't launch on a
-      # user's machine. Stage them from the toolkit; tauri.cuda.conf.json bundles
-      # them and the NSIS hook copies them next to the exe on install.
-      - name: Stage CUDA runtime DLLs (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $dst = 'app/src-tauri/cuda-runtime'
-          New-Item -ItemType Directory -Force -Path $dst | Out-Null
-          $bin = Join-Path $env:CUDA_PATH 'bin'
-          $copied = 0
-          foreach ($pat in 'cudart64_*.dll','cublas64_*.dll','cublasLt64_*.dll') {
-            Get-ChildItem (Join-Path $bin $pat) -ErrorAction SilentlyContinue | ForEach-Object {
-              Copy-Item $_.FullName $dst -Force
-              Write-Host "Staged $($_.Name)"
-              $copied++
-            }
-          }
-          if ($copied -lt 3) { throw "Expected cudart/cublas/cublasLt DLLs in $bin, staged only $copied" }
-
-      - name: Build CUDA bundles (Linux)
-        if: runner.os == 'Linux'
-        working-directory: app
-        env:
-          # Portable CPU fallback paths in the same binary (see release.yml).
-          GGML_NATIVE: 'OFF'
-          GGML_AVX512: 'OFF'
-          # Kept small on purpose: compiling ggml-cuda for many archs on a 2-core
-          # runner takes HOURS. Ampere(86)+Ada(89) covers RTX 30/40. Building GPU
-          # bundles locally (a fast multi-core box) is the recommended path — see
-          # docs/performance.md; CI CUDA is impractically slow on standard runners.
-          CMAKE_CUDA_ARCHITECTURES: '86;89'
-          # Prevent linuxdeploy's bundled strip from failing on CUDA fatbin / modern ELF sections.
-          NO_STRIP: 'true'
-        run: |
-          export LD_LIBRARY_PATH="${CUDA_PATH:-/usr/local/cuda}/lib64:${LD_LIBRARY_PATH:-}"
-          npx tauri build --features cuda --bundles deb,rpm -c '{"bundle":{"createUpdaterArtifacts":false}}'
-          npx tauri build --features cuda --bundles appimage --verbose -c '{"bundle":{"createUpdaterArtifacts":false}}' || \
-            echo "::warning::AppImage bundling failed (deb and rpm succeeded and will still be uploaded)"
-
-      # Windows also merges the CUDA overlay config so the runtime DLLs get
-      # bundled and copied next to the exe on install. Strip any legacy `"//"`
-      # comment property from older tags so Tauri's strict schema accepts it.
-      - name: Build CUDA bundles (Windows)
-        if: runner.os == 'Windows'
-        working-directory: app
-        shell: pwsh
-        env:
-          GGML_NATIVE: 'OFF'
-          GGML_AVX512: 'OFF'
-          CMAKE_CUDA_ARCHITECTURES: '86;89'
-          NVCC_APPEND_FLAGS: '-allow-unsupported-compiler'
-        run: |
-          $cfgPath = 'src-tauri/tauri.cuda.conf.json'
-          $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json -AsHashtable
-          $cfg.Remove('//')
-          if (-not $cfg.ContainsKey('bundle')) { $cfg['bundle'] = @{} }
-          $cfg['bundle']['createUpdaterArtifacts'] = $false
-          $cfg | ConvertTo-Json -Depth 10 | Set-Content $cfgPath -Encoding utf8
-          npx tauri build --features cuda --bundles nsis -c $cfgPath
-
-      # Rename each bundle with a `-cuda` suffix (so it never collides with the
-      # CPU release assets) and upload it to the existing release for the tag.
-      - name: Upload CUDA assets (Linux)
-        if: runner.os == 'Linux'
+      - name: Upload CUDA assets to existing release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
+          BUILD_RESULT: ${{ needs.build-cuda.result }}
         run: |
+          set -euo pipefail
           shopt -s nullglob
-          for f in app/src-tauri/target/release/bundle/appimage/*.AppImage \
-                   app/src-tauri/target/release/bundle/deb/*.deb \
-                   app/src-tauri/target/release/bundle/rpm/*.rpm; do
-            base="$(basename "$f")"
-            cuda="${base%.*}-cuda.${base##*.}"
-            cp "$f" "/tmp/$cuda"
-            gh release upload "$TAG" "/tmp/$cuda" --clobber --repo "$GITHUB_REPOSITORY"
-          done
-
-      - name: Upload CUDA assets (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.tag }}
-        # Only the NSIS installer is shipped for CUDA: its post-install hook copies
-        # the runtime DLLs next to the exe. The WiX/MSI target has no equivalent
-        # hook here, so a `-cuda.msi` would install but the DLLs would sit in the
-        # resources subfolder where the loader can't find them → skip it.
-        run: |
-          shopt -s nullglob
-          for f in app/src-tauri/target/release/bundle/nsis/*.exe; do
-            base="$(basename "$f")"
-            cuda="${base%.*}-cuda.${base##*.}"
-            cp "$f" "/tmp/$cuda"
-            gh release upload "$TAG" "/tmp/$cuda" --clobber --repo "$GITHUB_REPOSITORY"
-          done
+          files=(cuda-dist/*-cuda.*)
+          if [ "${#files[@]}" -gt 0 ]; then
+            ls -la "${files[@]}"
+            gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          fi
+          if [ "$BUILD_RESULT" != "success" ]; then
+            echo "::error::One or more CUDA builds failed (${BUILD_RESULT}); any completed CUDA assets were uploaded."
+            exit 1
+          fi
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No CUDA bundles were produced for ${TAG}."
+            exit 1
+          fi
