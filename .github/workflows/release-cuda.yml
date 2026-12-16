@@ -15,6 +15,15 @@ on:
       tag:
         description: 'Published release tag to attach CUDA builds to (e.g. v0.2.1)'
         required: true
+      platform:
+        description: 'Platforms to build (all, windows, or linux)'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - windows
+          - linux
 
 jobs:
   cuda:
@@ -23,9 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: ubuntu-22.04
-          - platform: windows-latest
+        platform: ${{ fromJson(inputs.platform == 'windows' && '["windows-latest"]' || inputs.platform == 'linux' && '["ubuntu-22.04"]' || '["ubuntu-22.04","windows-latest"]') }}
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -62,8 +69,17 @@ jobs:
         run: |
           $src = Join-Path $env:CUDA_PATH 'extras\visual_studio_integration\MSBuildExtensions'
           if (-not (Test-Path $src)) { throw "CUDA VS integration not found at $src" }
-          $dests = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\2022\*\MSBuild\Microsoft\VC\*\BuildCustomizations' -Directory -ErrorAction SilentlyContinue
-          if (-not $dests) { throw "No VS BuildCustomizations directory found" }
+          $roots = @()
+          $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+          if (Test-Path $vswhere) {
+            $roots += & $vswhere -all -products * -property installationPath 2>$null
+          }
+          $roots += Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\*\*' -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+          $roots += Get-ChildItem 'C:\Program Files (x86)\Microsoft Visual Studio\*\*' -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+          $dests = $roots | Where-Object { $_ } | Sort-Object -Unique | ForEach-Object {
+            Get-ChildItem (Join-Path $_ 'MSBuild\Microsoft\VC\*\BuildCustomizations') -Directory -ErrorAction SilentlyContinue
+          }
+          if (-not $dests) { throw "No VS BuildCustomizations directory found under: $($roots -join ', ')" }
           foreach ($d in $dests) {
             Copy-Item "$src\*" $d.FullName -Force
             Write-Host "Registered CUDA -> $($d.FullName)"
@@ -135,6 +151,7 @@ jobs:
           GGML_NATIVE: 'OFF'
           GGML_AVX512: 'OFF'
           CMAKE_CUDA_ARCHITECTURES: '86;89'
+          NVCC_APPEND_FLAGS: '-allow-unsupported-compiler'
         run: npx tauri build --features cuda -c src-tauri/tauri.cuda.conf.json
 
       # Rename each bundle with a `-cuda` suffix (so it never collides with the
